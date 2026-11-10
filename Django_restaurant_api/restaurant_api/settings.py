@@ -9,32 +9,34 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR.parent / ".env")
 
+# Django settings for restaurant_api project.
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 DEBUG = os.getenv("DEBUG") == "True"
-
 FIELD_ENCRYPTION_KEY = os.getenv("FIELD_ENCRYPTION_KEY")
-INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY")
 
+
+# NGROK URLs for local development
 NGROK_DJANGO =  os.getenv("NGROK_DJANGO") # your DRF server
 NGROK_FAST_API = os.getenv('NGROK_FAST_API')
 NGROK_WHATSAPP_FAST_API = os.getenv('NGROK_WHATSAPP_FAST_API')
 
-WHATSAPP_INTERNAL_API_KEY = os.getenv("WHATSAPP_INTERNAL_API_KEY")  # For verifying WhatsApp requests to Django
+
+# WhatsApp/Telegram internal API key for verifying requests and support
+INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME")
 
+
+
+# Terminal settings
 TERMINAL_PUBLIC_KEY = os.getenv("TERMINAL_PUBLIC_KEY")
 TERMINAL_SECRET_KEY = os.getenv("TERMINAL_SECRET_KEY")
 
 
+# Meta settings
 META_APP_ID = os.getenv('META_APP_ID') 
 META_CONFIG_ID = os.getenv('META_CONFIG_ID')
 META_APP_SECRET = os.getenv('META_APP_SECRET')
 META_REDIRECT_URI = os.getenv('META_REDIRECT_URI')
-
-
-LOCATIONIQ_KEY = os.getenv("LOCATIONIQ_KEY")
-MAIADDY_API_KEY = os.getenv("MAIADDY_API_KEY")
-GEOAPIFY_KEY = os.getenv("GEOAPIFY_KEY")
 
 
 
@@ -424,6 +426,12 @@ VPAY_LIVE_PUBLIC_KEY = os.getenv('VPAY_LIVE_PUBLIC_KEY')
 VPAY_LIVE_SECRET_KEY = os.getenv('VPAY_LIVE_SECRET_KEY')
 VPAY_WEBHOOK_SECRET = os.getenv('VPAY_WEBHOOK_SECRET')
 VPAY_DOMAIN = 'live'  # or 'sandbox'
+
+
+# Fincra Settings
+FINCRA_PUBLIC_API_KEY = os.getenv('FINCRA_PUBLIC_API_KEY')
+FINCRA_WEBHOOK_SECRET = os.getenv('FINCRA_WEBHOOK_SECRET')
+FINCRA_SECRET_API_KEY = os.getenv('FINCRA_SECRET_API_KEY')
 
 
 

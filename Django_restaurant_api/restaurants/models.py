@@ -59,7 +59,7 @@ class Restaurant(models.Model):
     first_name = models.CharField(max_length=100, null=True, blank=True)
     last_name = models.CharField(max_length=100, null=True, blank=True)
     
-    address = models.CharField(max_length=45, null=True, blank=True,
+    address = models.CharField(max_length=1000, null=True, blank=True,
         help_text="Physical address of the restaurant"
     )
 
@@ -286,7 +286,7 @@ class Restaurant(models.Model):
                 if clean_phone:
                     self.whatsapp_business_phone = clean_phone
         
-        # Capture old values BEFORE saving
+        # Capture old address values BEFORE saving cos we might need them
         if self.pk:
             try:
                 old = Restaurant.objects.only('lga', 'state', 'address', 'latitude', 'longitude').get(pk=self.pk)
@@ -413,6 +413,7 @@ def manage_restaurant_webhook(sender, instance, created, **kwargs):
                 old_latitude != instance.latitude or
                 old_longitude != instance.longitude
             )
+            print("Any location_changed", location_changed)
             
             print(f"SIGNAL: Old values - lga={old_lga}, state={old_state}, address={old_address}, latitude={old_latitude}, longitude={old_longitude}")
             print(f"SIGNAL: New values - lga={instance.lga}, state={instance.state}, address={instance.address}")

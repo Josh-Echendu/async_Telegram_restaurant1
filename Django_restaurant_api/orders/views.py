@@ -91,7 +91,7 @@ def restaurant_detail(request, restaurant_id):
         "user_id": user_id,
         'max_tables': restaurant.max_tables or 10,  # ✅ Now restaurant always exists!
         'business_type': restaurant.business_type,  # ✅ Now restaurant always exists!
-        'vpay_public_key': settings.VPAY_LIVE_PUBLIC_KEY,  # ✅ Pass VPAY public key to template
+        'fincra_public_key': 'pk_test_NmFlODQ4MzdiNTE0YTIzMjJhNDBjODUwOjoxNDMyNDc=',  # ✅ Pass FINCRA public key to template
     }
     print("context: ", context)
 
@@ -113,7 +113,7 @@ class CategoryListApiView(ListAPIView):
             mode = mode.lower()
 
         if not restaurant_id:
-            return Response({"error": "restaurant ID missing"}, status=404)
+            return Response({"error": "restaurant is missing"}, status=404)
 
         restaurant = (
             get_object_or_404(
@@ -161,6 +161,7 @@ class CategoryListApiView(ListAPIView):
 
 category_list_api_view = CategoryListApiView.as_view()
 
+
 # OuterRef → used inside a Subquery to refer to a field from the outer/main query.
 # Subquery → lets you embed a query inside another query, basically “I want this small query’s result for each row of my main query.”
 
@@ -186,7 +187,7 @@ class CategoryProductsApiView(ListAPIView):
         category_id = self.kwargs.get("category_id")
 
         if not restaurant_id:
-            raise Http404("Restaurant ID missing")
+            return Response({"error": "Restaurant is missing"}, status=404)
 
         restaurant = get_object_or_404(Restaurant.objects.only('rid', 'business_type'), rid=restaurant_id)
         business_type = (restaurant.business_type or "").lower()
@@ -891,7 +892,7 @@ class OrderBatchListCreateAPIView(APIView):
             print("total_price_123: ", total_price)
 
             session, final_amount, error_message = self.create_order_session(
-                dine_session=request.dine_session,
+                dine_session=request.dine_session if hasattr(request, 'dine_session') else None,
                 restaurant=restaurant,
                 user=user,
                 service_mode=service_mode, 
@@ -1156,24 +1157,26 @@ def save_session_with_unique_reference(session, max_retries=3):
 
 orderbatch_list_create_view =  OrderBatchListCreateAPIView.as_view()
 
+
+
 class CheckSessionAPIView(APIView):
 
     def post(self, request):
-        telegram_id = request.data.get("telegram_id")
+        user_id = request.data.get("user_id")
         session_id = request.data.get("session_id")
         restaurant_id = request.data.get("restaurant_id")
+        platform = (request.data.get("platform") or "").lower()
 
         restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
 
-        try:
-            user = TelegramUser.objects.get(
-                telegram_id=telegram_id
-        )
-        except TelegramUser.DoesNotExist:
-            return Response({"has_active_payment": False})
+        user = None
+        if platform == 'telegram':
+            user = TelegramUser.objects.get(telegram_id=user_id)
+        elif platform == 'whatsapp':
+            user = TelegramUser.objects.get(whatsapp_id=user_id)
 
         membership_exists = RestaurantMembership.objects.filter(
-            user=user,
+            customer_user=user,
             restaurant=restaurant
         ).exists()
         

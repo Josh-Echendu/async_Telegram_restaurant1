@@ -180,6 +180,134 @@ class VPayWebhookAPIView(APIView):
 vpay_webhook_api_view = csrf_exempt(VPayWebhookAPIView.as_view())
 
 
+class FincraWebhookAPIView(APIView):
+
+    def post(self, request, *args, **kwargs):
+        """
+        Handle Fincra payment confirmation webhook.
+        
+        Fincra sends a POST request when a payment is completed.
+        We find the CheckoutSession by transactionref and mark everything as paid.
+        """
+
+        print("request data: ", request.data)
+        if not verify_fincra_webhook(request):
+            logger.warning("Webhook verification failed")
+            return JsonResponse({'status': 'error', 'message': 'Invalid signature'}, status=403)
+
+        for attempt in range(3):
+            try:
+                data = json.loads(request.body)
+                logger.debug(f"Received Fincra webhook data: {data}")
+
+                transaction_ref = data.get('transactionref')
+                transaction_status = data.get('transaction_status')  # Only for card
+                amount_paid = data.get('amount')  # Amount in cents
+                fee = data.get('fee')
+                session_id = data.get('session_id')
+
+                logger.info(
+                    f"Webhook received: ref={transaction_ref}, "
+                    f"status={transaction_status}, amount={amount_paid}"
+                )
+
+                # Step 1: Find the checkout session
+                session = get_object_or_404(
+                    CheckoutSession,
+                    transaction_reference=transaction_ref
+                )
+
+                # Step 2: Determine if payment was successful
+                is_successful = False
+
+                if transaction_status is not None:  # This IS a card payment
+                    is_successful = transaction_status == 'success'
+                else:  # No transaction_status field = bank transfer
+                    is_successful = True  # Bank transfer: webhook only fires on success
+
+                if not is_successful:
+                    logger.info(f"Payment failed for session {session.session_id}")
+                    return JsonResponse({'status': 'ok', 'message': 'Recorded failed payment'})
+
+                # Step 3: Verify amount matches expected (with tolerance for rounding)
+                if session.expected_amount:
+                    expected = float(session.expected_amount)
+                    if amount_paid and abs(float(amount_paid) - expected) > 1.0:
+                        logger.warning(
+                            f"Amount mismatch for session {session.session_id}: "
+                            f"expected={expected}, received={amount_paid}"
+                        )
+                        return JsonResponse({'status': 'error', 'message': 'Amount mismatch'}, status=400)
+
+                with transaction.atomic():
+                    # Step 4: Mark session and order batch as paid
+                    session.payment_status = 'paid'
+                    session.paid_at = timezone.now()
+                    session.amount_received = amount_paid if amount_paid else None
+                    session.is_active = False
+                    session.bank_fee = fee if fee else None
+                    session.bank_choice = 'fincra'
+                    session.webhook_payload = data
+                    session.save()
+
+                    # Step 5: Update all OrderBatches in this session
+                    updated_count = OrderBatch.objects.filter(
+                        checkout_session=session
+                    ).update(payment_status='paid')
+
+
+                # Remove the user's active session from Redis
+                if session.platform == 'telegram':
+                    redis_key = f"telegram_dine_user_session:{session.restaurant.rid}:{session.telegram_user.telegram_id}"
+                elif session.platform == 'whatsapp':
+                    redis_key = f"whatsapp_dine_user_session:{session.restaurant.rid}:{session.telegram_user.whatsapp_id}"
+                else:
+                    redis_key = None
+
+                if redis_key:
+                    redis_client.delete(redis_key)
+
+                logger.info(
+                    f"Session {session.session_id} marked as paid. "
+                    f"{updated_count} order batches updated."
+                )
+
+                # Step 6: Send kitchen notification for each paid order
+                from orders.tasks import send_order_notifications
+
+                paid_batches = session.session_batches.filter(
+                    checkout_session=session,
+                    payment_status='paid'
+                )
+
+                for batch in paid_batches:
+                    if batch.restaurant and batch.telegram_user:
+                        send_order_notifications.delay(
+                            batch.restaurant.rid,
+                            batch.bid,
+                            batch.telegram_user.telegram_id,
+                        )
+                        logger.info(f"Kitchen notification queued for batch {batch.bid}")
+
+                return JsonResponse({'status': 'ok', 'message': 'Payment recorded successfully'})
+
+            except CheckoutSession.DoesNotExist:
+                logger.error(f"CheckoutSession not found for transactionref: {transaction_ref}")
+                return JsonResponse({'status': 'error', 'message': 'Session not found'}, status=404)
+
+            except Exception as e:
+                logger.exception(f"Webhook processing failed (attempt {attempt + 1}/3): {e}")
+                if attempt < 2:
+                    time.sleep(1)
+                else:
+                    return JsonResponse({'status': 'error', 'message': 'Internal error'}, status=500)
+
+        return JsonResponse({'status': 'error', 'message': 'Internal error'}, status=500)
+
+
+fincra_webhook_api_view = csrf_exempt(FincraWebhookAPIView.as_view())
+
+
 
 
 class HandlePOSAPIView(APIView):

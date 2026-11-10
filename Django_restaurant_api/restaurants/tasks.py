@@ -23,6 +23,7 @@ def create_or_update_restaurant_terminal_address(self, restaurant_id, **kwargs):
         address_id = data.get("data", {}).get("address_id")
         
         if restaurant_id and address_id:
+
             Restaurant = get_restaurant_model()
             Restaurant.objects.filter(rid=restaurant_id).update(
                 pick_up_address_id=address_id

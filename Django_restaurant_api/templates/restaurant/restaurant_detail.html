@@ -10,13 +10,9 @@
   {% csrf_token %}
   <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
   
-  <!-- LocationIQ Autocomplete -->
-  <script src="https://maps.locationiq.com/v3/js/autocomplete.js"></script>
-  <link rel="stylesheet" href="https://maps.locationiq.com/v3/css/autocomplete.css">
 
-  <!-- <script defer src="{% static 'js/address-autocomplete.js' %}"></script> -->
-  <!-- <script src="https://dropin-sandbox.vpay.africa/dropin/v1/initialise.js"></script> -->
-  <script src="https://dropin.vpay.africa/dropin/v1/initialise.js"></script>
+  <!-- Remove the VPay script and add this for fincra -->
+  <script src="https://unpkg.com/@fincra-engineering/checkout@2.2.0/dist/inline.min.js"></script>
   
   <script>
       let tg = null;
@@ -417,218 +413,322 @@
     }));
   },
 
-  // Add this utility function inside your x-data
-  async handleApiError(error, defaultMessage) {
 
-      if (error.response) {
-          // Check for session invalid response
-          if (error.response.data && error.response.data.session === false) {
-              const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
-              
-              const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
-              const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
-              const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
-              
-              this.sessionId = null;
-              this.isVerified = false;
+  // ------------------------------------------
+  // Create a single Axios instance (like _client)
+  // ------------------------------------------
+  getClient() {
+      let _client = null;
 
-              localStorage.removeItem(verifiedKey);
-              localStorage.removeItem(sessionIdKey);
-              localStorage.removeItem(tableKey);
-              this.showOtpModal = true;
-              this.toast = { visible: true, message: 'Session expired. Please verify again.' };
-              setTimeout(() => this.toast.visible = false, 3000);
-              return true; // Handled
-          }
-          
-          // Check for 401 unauthorized
-          if (error.response.status === 401) {
-                          
-              const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
-              const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
-              const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
-              
-              this.sessionId = null;
-              this.isVerified = false;
-
-              localStorage.removeItem(verifiedKey);
-              localStorage.removeItem(sessionIdKey);
-              localStorage.removeItem(tableKey);
-              this.showOtpModal = true;
-              this.toast = { visible: true, message: error.response.data?.error || 'Session expired. Please verify again.' };
-              setTimeout(() => this.toast.visible = false, 3000);
-              return true; // Handled
-          }
+      if (_client === null) {
+          _client = axios.create({
+              timeout: 15000, // 15 seconds
+          });
       }
-      return false; // Not handled
-  },
+      return _client;
+  }, // ← Comma is required here
 
-  async loadProducts(cid, retries = 3) {
-      const pathParts = window.location.pathname.split('/').filter(p => p);
-      const restaurantId = pathParts[2];
+  // ------------------------------------------
+  // Sleep helper (Python's asyncio.sleep)
+  // ------------------------------------------
+  sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+  }, // ← Comma is required here
 
-      if (!restaurantId) {
-          this.toast = { visible: true, message: 'Restaurant ID missing. Please scan QR again.' };
-          return;
-      }
+  async requestWithRetry(method, url, config = {}) {
+      const maxRetries = 3; // Maximum number of retries
+      const backoff = 500; // 0.5 seconds in milliseconds
 
-      for (let attempt = 1; attempt <= retries; attempt++) {
+      // ✅ USE this.getClient()
+      const client = this.getClient(); 
+      let lastException = null;
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
           try {
-              const url = `/api/restaurant/${restaurantId}/products/${cid}/?mode=${this.mode}`;
-
-              // 🔥 Build headers with session_id for dine-in users
-              const headers = {};
-              
-              // Only add session_id for dine-in mode (security)
-              if (this.mode === 'dine_in' && this.sessionId) {
-                  headers['X-Session-ID'] = this.sessionId;
-              }
-              
-              const response = await axios.get(url, { 
-                  timeout: 20000,
-                  headers: headers
+              const response = await client.request({
+                  method: method.toLowerCase(),
+                  url: url,
+                  ...config,
+                  validateStatus: (status) => status < 500 || status === 429 
               });
-              console.log('category_data: ', response.data)
 
-              const categoryProducts = response.data.category_products;
-              const allProducts = response.data.all;
-
-              // Always update ALL meals cache
-              this.allmeals = this.mapProducts(allProducts);
-
-              // Update current visible meals
-              this.meals = this.mapProducts(
-                  categoryProducts,
-                  cid === 'all' ? null : String(cid)
-              );
-
-              // Sort by in_stock descending
-              this.meals.sort((a, b) => b.in_stock - a.in_stock);
-
-              // Validate cart against all products
-              this.validateCart();
-
-              console.log('Loaded products successfully:', this.meals);
-              return; // success, exit retry loop
+              console.log(`API request to ${url} succeeded (attempt ${attempt + 1}/${maxRetries + 1}) - status ${response.status}`);
+              return [response, true];
 
           } catch (error) {
-              console.warn(`Attempt ${attempt} failed to load products:`, error);
+              lastException = error;
 
-              // Most common ways to read errors:
-              console.log('Full error object:', error);
-              console.log('Error message:', error.message);
-              console.log('Response data:', error.response?.data);
-              console.log('Status code:', error.response?.status);
-
-              // 🔥 CHECK IF SESSION ERROR WAS HANDLED
-              const handled = await this.handleApiError(error, 'Failed to load Products');
-              if (handled) {
-                  this.loading = false;
-                  return;
+              let errorMsg = error.message || String(error);
+              if (error.response?.data) {
+                  const body = typeof error.response.data === 'string'
+                      ? error.response.data
+                      : JSON.stringify(error.response.data);
+                  errorMsg = `${errorMsg} - Response: ${body.substring(0, 1000)}`;
               }
 
-              if (attempt === retries) {
-                  // Max retries reached
-                  this.meals = [];
-                  const message = error.response?.status === 404
-                      ? 'Products not found. Please scan QR again.'
-                      : 'Network error. Please try again later.';
-                  this.toast = { visible: true, message };
+              if (attempt < maxRetries) {
+                  const wait = backoff * Math.pow(2, attempt);
+                  console.warn(`Request to ${url} failed (attempt ${attempt + 1}/${maxRetries + 1}): ${errorMsg}. Retrying in ${(wait / 1000).toFixed(1)}s`);
+                  
+                  // ✅ USE this.sleep()
+                  await this.sleep(wait); 
               } else {
-                  // Retry after a short delay (1s, 2s, 3s)
-                  await new Promise(r => setTimeout(r, 1000 * attempt));
+                  console.error(`Request to ${url} failed after ${maxRetries + 1} attempts.`, errorMsg);
+                  return [null, false];
               }
           }
       }
-  }, // ← FIX: Added comma
+
+      return [null, false];
+  }, // ← Comma is required here
+
+    // ============================================================
+    // UTILITY: Handle API errors (session expiry, 401, etc.)
+    // ============================================================
+    async handleApiError(errorOrResponse, defaultMessage = 'Something went wrong') {
+
+        // Works with BOTH:
+        //  - Axios thrown error   → errorOrResponse.response exists
+        //  - Axios returned response (validateStatus) → errorOrResponse.status exists
+        
+        const response = errorOrResponse.response || errorOrResponse;
+        const status = response?.status;
+        const data = response?.data;
+
+        // Define userId ONCE at function scope (fixes ReferenceError bug)
+        const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
+
+        const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
+        const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
+        const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
+
+        const clearSession = () => {
+            this.sessionId = null;
+            this.isVerified = false;
+            localStorage.removeItem(verifiedKey);
+            localStorage.removeItem(sessionIdKey);
+            localStorage.removeItem(tableKey);
+        };
+
+        // ── CASE 1: Explicit session invalid (backend says `session: false`) ──
+        if (data && data.session === false) {
+            clearSession();
+            this.showOtpModal = true;
+            this.toast = { visible: true, message: 'Session expired. Please verify again.' };
+            setTimeout(() => this.toast.visible = false, 5000);
+            return true;
+        }
+
+        // ── CASE 2: 401 Unauthorized ──
+        if (status === 401) {
+            clearSession();
+            this.showOtpModal = true;
+            this.toast = {
+                visible: true,
+                message: data?.error || 'Session expired. Please verify again.'
+            };
+            setTimeout(() => this.toast.visible = false, 5000);
+            return true;
+        }
+
+        return false; // Not handled
+    },
+
+
+    // ============================================================
+    // loadProducts — uses the new requestWithRetry() utility
+    // ============================================================
+    async loadProducts(cid) {
+        const pathParts = window.location.pathname.split('/').filter(p => p);
+        const restaurantId = pathParts[2];
+
+        if (!restaurantId) {
+            this.toast = { visible: true, message: 'Restaurant ID missing. Please scan QR again.' };
+            return;
+        }
+
+        // Build headers (only add X-Session-ID for verified dine-in)
+        const headers = {};
+        if (this.mode === 'dine_in' && this.sessionId) {
+            headers['X-Session-ID'] = this.sessionId;
+        }
+
+        const url = `/api/restaurant/${restaurantId}/products/${cid}/?mode=${this.mode}`;
+
+        // requestWithRetry is defined in api-client.js (loaded before this Alpine component)
+        const [response, success] = await this.requestWithRetry('GET', url, { headers });
+
+        // ── Case A: Retries exhausted (network failure / all 5xx) ──
+        if (!success) {
+            this.meals = [];
+            this.toast = { visible: true, message: 'Network error. Please try again later.' };
+            return;
+        }
+
+        // ── Case B: 5xx came back as a 'success' (validateStatus allowed it through only if <500) ──
+        // NOTE: With validateStatus: (s) => s < 500, 5xx still throws → wouldn't reach here.
+        //       But defensively check anyway in case config changes later.
+        if (response.status >= 500) {
+            this.meals = [];
+            this.toast = { visible: true, message: 'Server is temporarily unavailable. Please try again.' };
+            return;
+        }
+
+        // ── Case C: 4xx — try session handler first ──
+        if (response.status >= 400) {
+            const handled = await this.handleApiError(response, 'Failed to load products');
+            if (handled) {
+                this.loading = false;
+                return;
+            }
+
+            // 404 → products not found
+            if (response.status === 404) {
+                this.meals = [];
+                this.toast = { visible: true, message: 'Products not found. Please scan QR again.' };
+                return;
+            }
+
+            // Other 4xx (400, 422, etc.)
+            this.meals = [];
+            this.toast = {
+                visible: true,
+                message: response.data?.message || response.data?.error || 'Failed to load products.'
+            };
+            return;
+        }
+
+        // ── Case D: 2xx — success ──
+        try {
+            const categoryProducts = response.data.category_products || [];
+            const allProducts = response.data.all || [];
+
+            // Update the all-products cache
+            this.allmeals = this.mapProducts(allProducts);
+
+            // Update the current visible meals
+            this.meals = this.mapProducts(
+                categoryProducts,
+                cid === 'all' ? null : String(cid)
+            );
+
+            // In-stock first
+            this.meals.sort((a, b) => b.in_stock - a.in_stock);
+
+            // Validate cart against fresh stock info
+            this.validateCart();
+
+            console.log('Loaded products successfully:', this.meals.length, 'items');
+        } catch (parseError) {
+            console.error('Failed to parse product response:', parseError);
+            this.meals = [];
+            this.toast = { visible: true, message: 'Received malformed data. Please try again.' };
+        }
+    },
   
   categories: [], 
   restaurantName: 'Fork & Co.', // Default value
   restaurantImage: '',
   loading: false,
 
-  
+    // ============================================================
+    // loadCategories — uses requestWithRetry()
+    // ============================================================
+    async loadCategories() {
+        const pathParts = window.location.pathname.split('/').filter(p => p);
+        const restaurantId = pathParts[2];
 
-  async loadCategories(retries = 3) {
-    const pathParts = window.location.pathname.split('/').filter(p => p);
-    const restaurantId = pathParts[2];
-
-    if (!restaurantId) {
-        this.toast = {
-            visible: true,
-            message: 'Restaurant is missing. Please scan QR again.'
-        };
-        return;
-    }
-
-    this.loading = true;
-
-    for (let attempt = 1; attempt <= retries; attempt++) {
-        try {
-
-            // 🔥 Build headers with session_id for dine-in users
-            const headers = {};
-
-            // Only add session_id for dine-in mode (security)
-            if (this.mode === 'dine_in' && this.sessionId) {
-                headers['X-Session-ID'] = this.sessionId;
-            }
-
-            const response = await axios.get(
-                `/api/restaurant/${restaurantId}/categories/?mode=${this.mode}`,
-                { 
-                  timeout: 20000, // 20s timeout
-                  headers: headers
-                }  
-            );
-
-
-            // ✅ CHANGE THIS LINE: Look inside response.data.categories
-            const categoryData = response.data.categories;
-            
-            this.restaurantName = response.data.restaurant_name || 'Fork & Co.';
-            this.restaurantImage = response.data.restaurant_image || '';
-            
-            this.categories = [
-              { id: 'all', name: 'All' },
-              ...categoryData.map(cat => ({
-                  id: cat.cid, // Ensure this matches your serializer field
-                  name: cat.title,
-                  restaurant_name: response.data.restaurant_name, // Use the new data!
-                  restaurant_image: response.data.restaurant_image,
-              }))
-            ];
-            
-            this.loading = false;
-            console.log('success......', this.categories)
-            return; // success, exit retry loop
-
-        } catch (error) {
-            console.error(`Attempt ${attempt} failed:`, error);
-
-            // 🔥 CHECK IF SESSION ERROR WAS HANDLED
-            const handled = await this.handleApiError(error, 'Failed to load Category');
-              if (handled) {
-                  this.loading = false;
-                  return;
-              }
-            if (attempt === retries) {
-                // Max retries reached
-                const message = error.response?.status === 404
-                    ? 'Restaurant not found. Please scan QR again.'
-                    : 'Network error. Please try again later.';
-
-                this.toast = { visible: true, message };
-            } else {
-                // Retry after a short delay
-                await new Promise(r => setTimeout(r, 1000 * attempt));
-                console.log('retrying.........');
-            }
+        if (!restaurantId) {
+            this.toast = {
+                visible: true,
+                message: 'Restaurant is missing. Please scan QR again.'
+            };
+            return;
         }
-    }
 
-    this.loading = false;
-  }, // ← FIX: Added comma
+        this.loading = true;
+
+        // Build headers (only add X-Session-ID for verified dine-in)
+        const headers = {};
+        if (this.mode === 'dine_in' && this.sessionId) {
+            headers['X-Session-ID'] = this.sessionId;
+        }
+
+        const url = `/api/restaurant/${restaurantId}/categories/?mode=${this.mode}`;
+
+        // requestWithRetry is defined in api-client.js
+        const [response, success] = await this.requestWithRetry('GET', url, { headers });
+
+        // ── Case A: Retries exhausted (network failure / all 5xx) ──
+        if (!success) {
+            this.loading = false;
+            this.toast = { visible: true, message: 'Network error. Please try again later.' };
+            return;
+        }
+
+        // ── Case B: 5xx returned (defensive — normally throws and is retried) ──
+        if (response.status >= 500) {
+            this.loading = false;
+            this.toast = { visible: true, message: 'Server is temporarily unavailable. Please try again.' };
+            return;
+        }
+
+        // ── Case C: 4xx — try session handler first ──
+        if (response.status >= 400) {
+            const handled = await this.handleApiError(response, 'Failed to load categories');
+            if (handled) {
+                this.loading = false;
+                return;
+            }
+
+            // 404 → restaurant not found
+            if (response.status === 404) {
+                this.loading = false;
+                this.toast = { visible: true, message: 'Restaurant not found. Please scan QR again.' };
+                return;
+            }
+
+            // Other 4xx (400, 422, etc.)
+            this.loading = false;
+            this.toast = {
+                visible: true,
+                message: response.data?.message || response.data?.error || 'Failed to load categories.'
+            };
+            return;
+        }
+
+        // ── Case D: 2xx — success ──
+        try {
+            const data = response.data;
+
+            // Defensive: ensure `categories` is always an array
+            const categoryData = Array.isArray(data.categories) ? data.categories : [];
+
+            // Update restaurant metadata
+            this.restaurantName = data.restaurant_name || 'Fork & Co.';
+            this.restaurantImage = data.restaurant_image || '';
+
+            // Build the categories list — 'All' first, then the real categories
+            this.categories = [
+                { id: 'all', name: 'All' },
+                ...categoryData.map(cat => ({
+                    id: cat.cid,
+                    name: cat.title,
+                    restaurant_name: data.restaurant_name,
+                    restaurant_image: data.restaurant_image,
+                }))
+            ];
+
+            this.loading = false;
+            console.log('Categories loaded:', this.categories.length);
+ 
+        } catch (parseError) {
+            console.error('Failed to parse category response:', parseError);
+            this.loading = false;
+            this.categories = [{ id: 'all', name: 'All' }];
+            this.toast = { visible: true, message: 'Received malformed data. Please try again.' };
+        }
+    },
 
   validateCart() {
 
@@ -762,63 +862,149 @@
         this.showTableModal = true;
     }
   },
+    
+    // ============================================================
+    // verifyOtp — uses requestWithRetry()
+    // ============================================================
+    async verifyOtp() {
+        // ── Client-side validation ──
+        if (!this.otpCode || this.otpCode.length !== 6) {
+            this.toast = { visible: true, message: '⚠️ Please enter a valid 6-digit OTP code' };
+            setTimeout(() => this.toast.visible = false, 3000);
+            return;
+        }
 
-  async verifyOtp() {
-    if (!this.otpCode || this.otpCode.length !== 6) {
-        this.toast = { visible: true, message: '⚠️ Please enter a valid 6-digit OTP code' };
-        setTimeout(() => this.toast.visible = false, 3000);
-        return;
-    }
-    
-    this.isVerifying = true;
-    
-    try {
+        // ── Prevent double-submit ──
+        if (this.isVerifying) {
+            return;
+        }
+
+        this.isVerifying = true;
+
+        // ── Build payload (platform-aware) ──
         const payload = {
             restaurant_id: this.restaurantId,
             otp_code: this.otpCode,
-            platform: this.platform
+            platform: this.platform,
         };
-        
+
         if (this.platform === 'telegram') {
             payload.telegram_id = this.telegramId;
         } else if (this.platform === 'whatsapp') {
             payload.whatsapp_id = this.userId;
         }
-        
-        const response = await axios.post('/restaurants/dine-in/verify-otp/', payload);
-        
-        if (response.data.success) {
+
+        // ── Send request with retry ──
+        const [response, success] = await this.requestWithRetry(
+            'POST',
+            '/restaurants/dine-in/verify-otp/',
+            { data: payload }
+        );
+
+        // ── Case A: Retries exhausted (network failure / all 5xx) ──
+        if (!success) {
+            this.isVerifying = false;
+            this.toast = { visible: true, message: '📡 Network error. Please check your connection and try again.' };
+            setTimeout(() => this.toast.visible = false, 5000);
+            return;
+        }
+
+        // ── Case B: 5xx came back (defensive — normally retried) ──
+        if (response.status >= 500) {
+            this.isVerifying = false;
+            this.toast = { visible: true, message: '❌ Server error. Please try again in a moment.' };
+            setTimeout(() => this.toast.visible = false, 5000);
+            this.otpCode = '';
+            return;
+        }
+
+        // ── Case C: 4xx errors ──
+        // The backend returns different errors for different cases:
+        //   400 → { error: 'Missing required fields' / 'Invalid or expired OTP' / 'Session already used' / 'This OTP has already being used' / 'Invalid session' }
+        //   403 → { error: 'User not linked to this restaurant' }
+        //   404 → { error: 'User not registered' }
+        //   429 → throttled (rate limit)
+        if (response.status >= 400) {
+            this.isVerifying = false;
+
+            const backendError = response.data?.error;
+
+            // Rate-limit (throttle) — special message
+            if (response.status === 429) {
+                this.toast = { visible: true, message: '⏳ Too many attempts. Please wait a minute and try again.' };
+                setTimeout(() => this.toast.visible = false, 6000);
+                return;
+            }
+
+            // User not linked to this restaurant — permanent error, no point retrying
+            if (response.status === 403) {
+                this.toast = { visible: true, message: `🚫 ${backendError || 'You are not linked to this restaurant.'}` };
+                setTimeout(() => this.toast.visible = false, 6000);
+                return;
+            }
+
+            // User not registered
+            if (response.status === 404) {
+                this.toast = { visible: true, message: `❌ ${backendError || 'User not registered. Please open this via the official bot.'}` };
+                setTimeout(() => this.toast.visible = false, 6000);
+                return;
+            }
+
+            // 400 — most likely wrong/expired OTP
+            this.toast = { visible: true, message: `❌ ${backendError || 'Invalid OTP'}` };
+            setTimeout(() => this.toast.visible = false, 4000);
+            this.otpCode = '';
+            return;
+        }
+
+        // ── Case D: 2xx — success ──
+        try {
+            const data = response.data;
+
+            if (!data.success) {
+                // Backend responded 200 but success=false — treat as failure
+                this.isVerifying = false;
+                this.toast = { visible: true, message: `❌ ${data.error || 'Verification failed'}` };
+                setTimeout(() => this.toast.visible = false, 4000);
+                this.otpCode = '';
+                return;
+            }
+
+            // ── Save session state ──
             this.isVerified = true;
-            this.sessionId = response.data.session_id;
-            this.table_number = response.data.table_number;
+            this.sessionId = data.session_id;
+            this.table_number = data.table_number;
             this.showOtpModal = false;
-            
-            // ✅ FIXED: Use user-specific keys
+
+            // ── Persist to localStorage (user-specific keys) ──
             const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
             const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
             const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
             const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
-            
+
             localStorage.setItem(verifiedKey, 'true');
             localStorage.setItem(tableKey, this.table_number);
-            localStorage.setItem(sessionIdKey, response.data.session_id);
-            
-            this.toast = { visible: true, message: `✅ Verified! Table ${this.table_number}` };
-            setTimeout(() => this.toast.visible = false, 3000);
-            
+            localStorage.setItem(sessionIdKey, data.session_id);
+
+            // ── Success toast (include waiter name if provided) ──
+            const waiterName = data.waiter_name || 'your waiter';
+            this.toast = { visible: true, message: `✅ Verified! Table ${this.table_number} · Waiter: ${waiterName}` };
+            setTimeout(() => this.toast.visible = false, 4000);
+
+            this.isVerifying = false;
+
+            // ── Load menu now that we're verified ──
             this.loadCategories();
             this.loadProducts('all');
+
+        } catch (parseError) {
+            console.error('Failed to parse OTP response:', parseError);
+            this.isVerifying = false;
+            this.toast = { visible: true, message: '❌ Unexpected response. Please try again.' };
+            setTimeout(() => this.toast.visible = false, 5000);
+            this.otpCode = '';
         }
-    } catch (error) {
-        const errorMsg = error.response?.data?.error || 'Invalid OTP';
-        this.toast = { visible: true, message: `❌ ${errorMsg}` };
-        setTimeout(() => this.toast.visible = false, 4000);
-        this.otpCode = '';
-    } finally {
-        this.isVerifying = false;
-    }
-  },
-    
+    },
 
   initOtpVerification() {
     const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
@@ -1031,43 +1217,145 @@
     };
   },
 
+    // ============================================================
+    // reapplyRequest — re-apply after host declined
+    // Uses requestWithRetry() + proper error handling
+    // ============================================================
+    async reapplyRequest() {
+        // ── Prevent double-submit ──
+        if (this.isReapplying) {
+            return;
+        }
 
-  // Inside your x-data
-  reapplyRequest() {
-      const idempotencyKey = `join_${this.userId}_${this.restaurantId}_${Date.now()}`;
+        // ── Build idempotency key (client-side dedup within same millisecond) ──
+        const effectiveUserId = this.platform === 'telegram' ? this.telegramId : this.userId;
+        const idempotencyKey = `join_${effectiveUserId}_${this.restaurantId}_${Date.now()}`;
 
-      // ✅ Use correct ID per platform
-      const effectiveUserId = this.platform === 'telegram' ? this.telegramId : this.userId;
+        const payload = {
+            platform: this.platform,
+            user_id: effectiveUserId,
+            restaurant_id: this.restaurantId,
+            idempotency_key: idempotencyKey,
+        };
 
-      const payload = {
-          platform: this.platform,
-          user_id: effectiveUserId,      // ✅ 5680934456 for Telegram
-          restaurant_id: this.restaurantId,
-          idempotency_key: idempotencyKey,
-      };
-      console.log('Reapplying with payload:', payload);
-      
-      this.isReapplying = true;
+        console.log('Reapplying with payload:', payload);
+        this.isReapplying = true;
 
-      axios.post('/restaurants/dine-in/request-join/', payload)
-          .then(response => {
-              this.isReapplying = false;
-              this.showDeclinedModal = false;
-              this.showWaitingModal = true;
+        // ── Send request with retry ──
+        const [response, success] = await this.requestWithRetry(
+            'POST',
+            '/restaurants/dine-in/request-join/',
+            { data: payload }
+        );
 
-              // ✅ RESTART SSE — new connection
-              this.startSSEConnection();
-              
-              this.toast = { visible: true, message: '✅ Request sent again! Waiting for host...' };
-              setTimeout(() => this.toast.visible = false, 7000);
-          })
-          .catch(error => {
-              this.isReapplying = false;
-              console.error('Reapply failed:', error);
-              this.toast = { visible: true, message: '❌ Failed to reapply. Please try again.' };
-              setTimeout(() => this.toast.visible = false, 7000);
-          });
-  },
+        // ── Case A: Retries exhausted (network failure / all 5xx) ──
+        if (!success) {
+            this.isReapplying = false;
+            this.toast = { visible: true, message: '📡 Network error. Please check your connection and try again.' };
+            setTimeout(() => this.toast.visible = false, 6000);
+            return;
+        }
+
+        // ── Case B: 5xx came back (defensive — normally retried) ──
+        if (response.status >= 500) {
+            this.isReapplying = false;
+            this.toast = { visible: true, message: '❌ Server error. Please try again in a moment.' };
+            setTimeout(() => this.toast.visible = false, 6000);
+            return;
+        }
+
+        // ── Case C: 4xx errors ──
+        // Backend can return:
+        //   400 → { error: 'Missing required fields' | 'Invalid platform' }
+        //   403 → { error: 'unauthorized' } (internal API key mismatch — rare on client)
+        //   404 → { error: 'User not registered' } | (get_object_or_404 → HTML 404)
+        if (response.status >= 400) {
+            this.isReapplying = false;
+
+            const backendError = response.data?.error;
+
+            // 403 — internal API key mismatch. Not user's fault, show generic
+            if (response.status === 403) {
+                this.toast = { visible: true, message: '🚫 Access denied. Please contact support.' };
+                setTimeout(() => this.toast.visible = false, 6000);
+                return;
+            }
+
+            // 404 — user not registered OR session not found
+            if (response.status === 404) {
+                this.toast = { visible: true, message: `❌ ${backendError || 'Session expired. Please scan the QR again.'}` };
+                setTimeout(() => this.toast.visible = false, 6000);
+                return;
+            }
+
+            // 400 — missing fields or invalid platform
+            this.toast = { visible: true, message: `❌ ${backendError || 'Failed to reapply. Please try again.'}` };
+            setTimeout(() => this.toast.visible = false, 6000);
+            return;
+        }
+
+        // ── Case D: 2xx — success ──
+        try {
+            const data = response.data;
+
+            // Backend sometimes returns success=true with different statuses:
+            //   200 → already pending / already accepted / already host
+            //   201 → newly pending
+            // All of these should transition to the waiting state.
+
+            if (!data.success) {
+                this.isReapplying = false;
+                this.toast = { visible: true, message: `❌ ${data.error || data.message || 'Failed to reapply.'}` };
+                setTimeout(() => this.toast.visible = false, 6000);
+                return;
+            }
+
+            // ── Handle different backend statuses ──
+            const status = data.status;   // 'pending' | 'accepted' | undefined
+            const isNewlyPending = response.status === 201;
+
+            this.isReapplying = false;
+            this.showDeclinedModal = false;
+
+            if (status === 'accepted') {
+                // User is already the host, or already a participant
+                this.showWaitingModal = false;
+                this.toast = { visible: true, message: `✅ ${data.message || 'You are already at this table.'}` };
+                setTimeout(() => this.toast.visible = false, 5000);
+
+                // Load the menu immediately since they're already accepted
+                this.loadCategories();
+                this.loadProducts('all');
+                return;
+            }
+
+            if (status === 'pending' || isNewlyPending) {
+                // Show waiting modal and restart SSE
+                this.showWaitingModal = true;
+                this.startSSEConnection();
+
+                const message = isNewlyPending
+                    ? '✅ Request sent! Waiting for host to accept...'
+                    : '⏳ Still waiting for host. We\'ll notify you when they respond.';
+
+                this.toast = { visible: true, message };
+                setTimeout(() => this.toast.visible = false, 7000);
+                return;
+            }
+
+            // Fallback — unknown status shape
+            this.showWaitingModal = true;
+            this.startSSEConnection();
+            this.toast = { visible: true, message: '✅ Request sent! Waiting for host...' };
+            setTimeout(() => this.toast.visible = false, 7000);
+
+        } catch (parseError) {
+            console.error('Failed to parse reapply response:', parseError);
+            this.isReapplying = false;
+            this.toast = { visible: true, message: '❌ Unexpected response. Please try again.' };
+            setTimeout(() => this.toast.visible = false, 6000);
+        }
+    },
 
   placeOrder() {
 
@@ -1179,10 +1467,7 @@
           
           if (data.blocked) {
               this.paymentSessionActive = true;
-              this.toast = {
-                  visible: true,
-                  message: '⚠️ You have a pending payment. Complete it before ordering again.'
-              };
+              this.toast = { visible: true, message: '⚠️ You have a pending payment. Complete it before ordering again.' };
               setTimeout(() => this.toast.visible = false, 10000);
               this.isSubmittingDelivery = false;
               return;
@@ -1197,10 +1482,7 @@
               this.loadProducts(this.activeCategory);
               this.showPricePreview = false;
               this.showCart = true;
-              this.toast = {
-                  visible: true,
-                  message: '⚠️ Some items are out of stock and have been disabled in your cart.'
-              };
+              this.toast = { visible: true, message: '⚠️ Some items are out of stock and have been disabled in your cart.' };
               setTimeout(() => this.toast.visible = false, 10000);
               this.isSubmittingDelivery = false;
               return;
@@ -1210,61 +1492,54 @@
               throw new Error(data.message || 'Failed to create order');
           }
           
-          if (window.VPayDropin) {
-              // 🎯 Map paymentMethod to correct VPay library channels ('bank' or 'card')
-              const vpayChannel = paymentMethod === 'transfer' ? 'bank' : 'card';
+          // ===== FINCRA PAYMENT LOGIC =====
+         if (window.Fincra) {
+             const options = {
+                 key: 'pk_test_NmFlODQ4MzdiNTE0YTIzMjJhNDBjODUwOjoxNDMyNDc=', // Fixed from publicKey to key
+                 amount: data.final_amount,
+                 currency: 'NGN',
+                 reference: data.transactionref,
+                 customer: {
+                     name: this.deliveryInfo.firstName + ' ' + this.deliveryInfo.lastName,
+                     email: this.deliveryInfo.email || 'customer@vibeflowtech.com',
+                     phoneNumber: this.deliveryInfo.phone
+                 },
+                 
+                 paymentMethods: ['bank_transfer', 'card'], 
+                 defaultPaymentMethod: paymentMethod === 'transfer' ? 'bank_transfer' : 'card',
+                 feeBearer: 'customer',
 
-              const options = {
-                  amount: data.final_amount,
-                  currency: 'NGN',
-                  domain: 'sandbox',
-                  key: data.public_key,
-                  email: 'customer@example.com',
-                  transactionref: data.transactionref,
-                  customer_logo: 'https://www.vpay.africa/static/media/vpayLogo.91e11322.svg',
-                  customer_service_channel: '+2348000000000',
-                  txn_charge: 0,
-                  txn_charge_type: 'flat',
-
-                  // 🔒 LOCK CHANNEL DOWN EXPLICITLY
-                  channels: [vpayChannel], 
-
-                  onSuccess: (vpayResponse) => {
-                      console.log('Delivery payment successful:', vpayResponse);
-                      this.showPricePreview = false;
-                      this.showDeliveryForm = false;
-                      this.showCart = false;
-                      this.clearCart();
-                      this.deliveryInfo = {
-                          firstName: '', lastName: '', phone: '', address: '',
-                          lga: '', state: '', country: 'Nigeria', country_code: 'NG',
-                          landmark: '', specialInstructions: ''
-                      };
-                      
-                      const msg = this.platform === 'telegram'
-                          ? '🚚 Payment successful! Your order is being prepared. Check Telegram for updates.'
-                          : '🚚 Payment successful! Your order is being prepared. Check WhatsApp for updates.';
-                      
-                      this.toast = { visible: true, message: msg };
-                      setTimeout(() => this.toast.visible = false, 7200);
-                      this.isSubmittingDelivery = false;
-                  },
-                  onExit: (vpayResponse) => {
-                      console.log('Delivery payment cancelled:', vpayResponse);
-                      this.toast = {
-                          visible: true,
-                          message: 'Payment cancelled. You can try again.'
-                      };
-                      setTimeout(() => this.toast.visible = false, 5000);
-                      this.isSubmittingDelivery = false;
-                  }
-              };
-              
-              const { open } = VPayDropin.create(options);
-              open();
-          } else {
-              throw new Error('Payment system unavailable');
-          }
+                 onSuccess: (fincraResponse) => {
+                     console.log('✅ Payment successful:', fincraResponse);
+                     this.showPricePreview = false;
+                     this.showDeliveryForm = false;
+                     this.showCart = false;
+                     this.clearCart();
+                     this.deliveryInfo = {
+                         firstName: '', lastName: '', phone: '', address: '',
+                         lga: '', state: '', country: 'Nigeria', country_code: 'NG',
+                         landmark: '', specialInstructions: ''
+                     };
+                     
+                     const msg = '🚚 Payment successful! Your order is being prepared.';
+                     
+                     this.toast = { visible: true, message: msg };
+                     setTimeout(() => this.toast.visible = false, 7200);
+                     this.isSubmittingDelivery = false;
+                 },
+                 onClose: () => {
+                     console.log('❌ Payment cancelled.');
+                     this.toast = { visible: true, message: 'Payment cancelled. You can try again.' };
+                     setTimeout(() => this.toast.visible = false, 5000);
+                     this.isSubmittingDelivery = false;
+                 }
+             };
+             
+             // ✅ Calling initialize() automatically opens the Fincra Modal
+             Fincra.initialize(options);
+         } else {
+             throw new Error('Fincra Payment system unavailable');
+         }
           
       } catch (error) {
           console.error('Delivery payment error:', error);
@@ -1441,170 +1716,195 @@
       }
   },
 
-  // REPLACED: Now calls preview first, then shows price screen
-  async submitDeliveryOrder() {
-    if (this.isSubmittingDelivery) return;
-    
-    // Validate delivery info
-    if (!this.deliveryInfo.firstName.trim()) {
-      this.toast = { visible: true, message: 'Please enter your first name' };
-      setTimeout(() => this.toast.visible = false, 3000);
-      return;
-    }
 
-    if (!this.deliveryInfo.lastName.trim()) {
-      this.toast = { visible: true, message: 'Please enter your last name' };
-      setTimeout(() => this.toast.visible = false, 3000);
-      return;
-    }
+    async submitDeliveryOrder() {
+        if (this.isSubmittingDelivery) return;
 
-    // Phone: must be exactly 10 digits, no leading zero
-    const phoneDigits = this.deliveryInfo.phone.replace(/\D/g, '');
-    if (phoneDigits.length !== 10) {
-      this.toast = { visible: true, message: 'Please enter a valid 10-digit phone number' };
-      setTimeout(() => this.toast.visible = false, 3000);
-      return;
-    }
-    if (phoneDigits.startsWith('0')) {
-      this.toast = { visible: true, message: 'Phone number should not start with 0. Just enter the 10 digits after the 0.' };
-      setTimeout(() => this.toast.visible = false, 4000);
-      return;
-    }
-    
-  if (!this.deliveryInfo.state.trim()) {
-    this.toast = { visible: true, message: 'Please select your state' };
-    setTimeout(() => this.toast.visible = false, 3000);
-    return;
-  }
+        // ── Client-side validation (fast fail before hitting server) ──
+        if (!this.deliveryInfo.firstName.trim()) {
+            this.toast = { visible: true, message: 'Please enter your first name' };
+            setTimeout(() => this.toast.visible = false, 3000);
+            return;
+        }
 
-  if (!this.deliveryInfo.lga.trim()) {
-    this.toast = { visible: true, message: 'Please select your LGA' };
-    setTimeout(() => this.toast.visible = false, 3000);
-    return;
-  }
+        if (!this.deliveryInfo.lastName.trim()) {
+            this.toast = { visible: true, message: 'Please enter your last name' };
+            setTimeout(() => this.toast.visible = false, 3000);
+            return;
+        }
 
-// Country is auto-set to Nigeria, no validation needed
-    
-    this.isPreviewLoading = true;
-    
-    try {
-      const pathParts = window.location.pathname.split('/').filter(p => p);
-      const restaurantId = pathParts[2];
-      
-      // Step 1: Call PREVIEW API to get calculated prices
-      const previewPayload = {
-        cart_items: this.cart.map(i => ({ pid: i.pid, quantity: i.quantity, price: i.price })),
-        delivery_info: this.deliveryInfo,
-      };
-      
-      const previewResponse = await axios.post(
-        `/api/preview-order/${restaurantId}/`,
-        previewPayload,
-        { timeout: 10000 }
-      );
-      
-      const data = previewResponse.data;
-      
-      // CASE 1: Empty cart
-      if (data.empty_cart === true) {
-        // Close delivery form
-        this.showDeliveryForm = false;
-        
-        // Show toast message
-        this.toast = { 
-          visible: true, 
-          message: '🛒 Your cart is empty! Add some items before checkout.' 
+        const phoneDigits = this.deliveryInfo.phone.replace(/\D/g, '');
+        if (phoneDigits.length !== 10) {
+            this.toast = { visible: true, message: 'Please enter a valid 10-digit phone number' };
+            setTimeout(() => this.toast.visible = false, 3000);
+            return;
+        }
+        if (phoneDigits.startsWith('0')) {
+            this.toast = { visible: true, message: 'Phone number should not start with 0.' };
+            setTimeout(() => this.toast.visible = false, 4000);
+            return;
+        }
+
+        if (!this.deliveryInfo.state.trim()) {
+            this.toast = { visible: true, message: 'Please select your state' };
+            setTimeout(() => this.toast.visible = false, 3000);
+            return;
+        }
+
+        if (!this.deliveryInfo.lga.trim()) {
+            this.toast = { visible: true, message: 'Please select your LGA' };
+            setTimeout(() => this.toast.visible = false, 3000);
+            return;
+        }
+
+        this.isPreviewLoading = true;
+
+        const pathParts = window.location.pathname.split('/').filter(p => p);
+        const restaurantId = pathParts[2];
+
+        const previewPayload = {
+            cart_items: this.cart.map(i => ({ pid: i.pid, quantity: i.quantity, price: i.price })),
+            delivery_info: this.deliveryInfo,
         };
-        setTimeout(() => this.toast.visible = false, 4000);
-        
-        // Close delivery form and don't proceed
-        return;
-      }
-      
-      // CASE 2: Out of stock items detected
-      if (data.out_of_stock === true && data.product_ids) {
-        // Update cart to mark out-of-stock items
-        this.cart = this.cart.map(item => {
-          if (data.product_ids.includes(item.pid)) {
-            return { ...item, in_stock: false };
-          }
-          return item;
-        });
-        
-        // Save the updated cart
-        this.saveCart();
-        
-        // Reload products to refresh stock status
-        this.loadProducts(this.activeCategory);
-        
-        // Close delivery form
-        this.showDeliveryForm = false;
-        
-        // Open cart drawer so user sees the disabled items
-        this.showCart = true;
-        
-        // Show toast with details
-        const removedItems = data.removed_items || [];
-        const message = removedItems.length > 0 
-          ? `⚠️ ${removedItems.join(', ')} ${removedItems.length === 1 ? 'is' : 'are'} out of stock and disabled in your cart.`
-          : '⚠️ Some items are out of stock and have been disabled in your cart.';
-        
-        this.toast = { 
-          visible: true, 
-          message: message
-        };
-        setTimeout(() => this.toast.visible = false, 10000);
-        
-        return;
-      }
-      
-      // CASE 3: Success - all items in stock
-      if (data.success === true) {
-        
-        // Store the price breakdown from backend
-        this.priceBreakdown = {
-          subtotal: data.subtotal,
-          vat: data.vat,
-          delivery_fee: data.delivery_fee,
-          total: data.total,
-          prep_time: data.prep_time_minutes,
-          prep_time_display: data.prep_time_display,
-          prep_days: data.prep_days,  // ← ADD THIS
-          prep_days_display: data.prep_days_display  // ← ADD THIS
-        };
-        
-        // Close delivery form, show price preview
-        this.showDeliveryForm = false;
-        this.showPricePreview = true;
-        return;
-      }
-      
-      // CASE 4: Any other error
-      throw new Error('Unexpected response from preview API');
-      
-    } catch (error) {
-      console.error('Preview failed:', error);
 
-      // Handle 409 Conflict (lock conflict) - just show message and let user retry manually
-      if (error.response?.status === 409) {
-          const message = error.response?.data?.message || 'Another order is being processed. Please wait and try again.';
-          this.toast = { visible: true, message };
-          setTimeout(() => this.toast.visible = false, 5000);
-          return; // Stop here, don't retry automatically
-      }
-      
-      // 🔥 USE your getErrorMessage function to get backend error messages
-      const errorMessage = this.getErrorMessage(error);
-      
-      this.toast = { 
-        visible: true, 
-        message: errorMessage  // ← Now shows actual backend error!
-      };
-      setTimeout(() => this.toast.visible = false, 7000);
-    } finally {
-      this.isPreviewLoading = false;
-    }
-  },
+        const [response, success] = await this.requestWithRetry(
+            'POST',
+            `/api/preview-order/${restaurantId}/`,
+            { data: previewPayload }
+        );
+
+        // ── Network failure / all 5xx after retries ──
+        if (!success) {
+            this.isPreviewLoading = false;
+            this.toast = { visible: true, message: '📡 Network error. Please check your connection and try again.' };
+            setTimeout(() => this.toast.visible = false, 6000);
+            return;
+        }
+
+        // ── 5xx returned (defensive) ──
+        if (response.status >= 500) {
+            this.isPreviewLoading = false;
+            this.toast = { visible: true, message: '❌ Server error. Please try again in a moment.' };
+            setTimeout(() => this.toast.visible = false, 6000);
+            return;
+        }
+
+        // ── 4xx errors ──
+        // Backend returns:
+        //   400 → empty_cart, missing_delivery_info, invalid_phone, geocoding_failed,
+        //         delivery_unavailable, invalid cart items, distance too far
+        //   500 → internal server error
+        if (response.status >= 400) {
+            this.isPreviewLoading = false;
+
+            const data = response.data || {};
+
+            // Handle special cases that need UI action
+            if (data.empty_cart === true) {
+                this.showDeliveryForm = false;
+                this.toast = { visible: true, message: '🛒 Your cart is empty! Add some items before checkout.' };
+                setTimeout(() => this.toast.visible = false, 4000);
+                return;
+            }
+
+            if (data.out_of_stock === true && data.product_ids) {
+                this.cart = this.cart.map(item => {
+                    if (data.product_ids.includes(item.pid)) {
+                        return { ...item, in_stock: false };
+                    }
+                    return item;
+                });
+                this.saveCart();
+                this.loadProducts(this.activeCategory);
+                this.showDeliveryForm = false;
+                this.showCart = true;
+
+                const removedItems = data.removed_items || [];
+                const message = removedItems.length > 0
+                    ? `⚠️ ${removedItems.join(', ')} ${removedItems.length === 1 ? 'is' : 'are'} out of stock and disabled in your cart.`
+                    : '⚠️ Some items are out of stock and have been disabled in your cart.';
+
+                this.toast = { visible: true, message };
+                setTimeout(() => this.toast.visible = false, 10000);
+                return;
+            }
+
+            // All other 4xx — show backend message (it's user-facing)
+            this.toast = {
+                visible: true,
+                message: data.message || data.error || 'Failed to preview order. Please try again.'
+            };
+            setTimeout(() => this.toast.visible = false, 7000);
+            return;
+        }
+
+        // ── 200 OK — success path ──
+        try {
+            const data = response.data;
+
+            // Defensive: backend sometimes returns success=false with 200 for out_of_stock
+            if (data.empty_cart === true) {
+                this.isPreviewLoading = false;
+                this.showDeliveryForm = false;
+                this.toast = { visible: true, message: '🛒 Your cart is empty! Add some items before checkout.' };
+                setTimeout(() => this.toast.visible = false, 4000);
+                return;
+            }
+
+            if (data.out_of_stock === true && data.product_ids) {
+                this.isPreviewLoading = false;
+                this.cart = this.cart.map(item => {
+                    if (data.product_ids.includes(item.pid)) {
+                        return { ...item, in_stock: false };
+                    }
+                    return item;
+                });
+                this.saveCart();
+                this.loadProducts(this.activeCategory);
+                this.showDeliveryForm = false;
+                this.showCart = true;
+
+                const removedItems = data.removed_items || [];
+                const message = removedItems.length > 0
+                    ? `⚠️ ${removedItems.join(', ')} ${removedItems.length === 1 ? 'is' : 'are'} out of stock and disabled in your cart.`
+                    : '⚠️ Some items are out of stock and have been disabled in your cart.';
+
+                this.toast = { visible: true, message };
+                setTimeout(() => this.toast.visible = false, 10000);
+                return;
+            }
+
+            if (data.success === true) {
+                // Store the price breakdown
+                this.priceBreakdown = {
+                    subtotal: data.subtotal,
+                    vat: data.vat,
+                    delivery_fee: data.delivery_fee,
+                    total: data.total,
+                    prep_time: data.prep_time_minutes,
+                    prep_time_display: data.prep_time_display,
+                    prep_days: data.prep_days,
+                    prep_days_display: data.prep_days_display,
+                };
+
+                this.isPreviewLoading = false;
+                this.showDeliveryForm = false;
+                this.showPricePreview = true;
+                return;
+            }
+
+            // Backend returned 200 but neither success nor a known error shape
+            this.isPreviewLoading = false;
+            this.toast = { visible: true, message: '❌ Unexpected response. Please try again.' };
+            setTimeout(() => this.toast.visible = false, 6000);
+
+        } catch (parseError) {
+            console.error('Failed to parse preview response:', parseError);
+            this.isPreviewLoading = false;
+            this.toast = { visible: true, message: '❌ Unexpected response. Please try again.' };
+            setTimeout(() => this.toast.visible = false, 6000);
+        }
+    },
 
   getErrorMessage(error) {
     // Network error (no response from server)
@@ -1631,30 +1931,62 @@
     
   async checkPaymentSession() {
     try {
-      const pathParts = window.location.pathname.split('/').filter(p => p);
-      const restaurantId = pathParts[2];
+        const pathParts = window.location.pathname.split('/').filter(p => p);
+        const restaurantId = pathParts[2];
 
-      const res = await axios.post('/api/check-session/', {
-        telegram_id: this.telegramId,
-        session_id: this.sessionId,
-        restaurant_id: restaurantId
-      });
-
-      if (res.data.has_active_payment) {
-        this.paymentSessionActive = true;
-
-        this.toast = {
-          visible: true,
-          message: '⚠️ You have a pending payment. Complete it before ordering again.'
+        const payload = {
+            session_id: this.sessionId,
+            restaurant_id: restaurantId,
+            platform: this.platform,
         };
 
-        setTimeout(() => this.toast.visible = false, 5000);
-      }
+        if (this.platform === 'telegram') {
+            payload.user_id = this.telegramId;
+        } else if (this.platform === 'whatsapp') {
+            payload.user_id = this.userId;
+        }
+
+        const [response, success] = await this.requestWithRetry(
+            'POST',
+            '/api/check-session/',
+            { data: payload }
+        );
+
+        // ── Network failure / all 5xx after retries ──
+        if (!success || response.status >= 500) {
+            console.error('Session check failed: network or server error');
+            return; // silent — non-critical check
+        }
+
+        // ── 404 → user not linked to restaurant ──
+        if (response.status === 404) {
+            console.warn('Session check: user not linked to this restaurant');
+            return;
+        }
+
+        // ── Any other 4xx ──
+        if (response.status >= 400) {
+            console.warn('Session check: unexpected status', response.status, response.data);
+            return;
+        }
+
+        // ── 2xx → check the flag ──
+        if (response.data.has_active_payment) {
+            this.paymentSessionActive = true;
+
+            this.toast = {
+                visible: true,
+                message: '⚠️ You have a pending payment. Complete it before ordering again.'
+            };
+
+            setTimeout(() => this.toast.visible = false, 5000);
+        }
 
     } catch (err) {
-      console.error('Session check failed', err);
+        console.error('Session check failed', err);
     }
-  }
+},
+
 }"
 
 x-init="

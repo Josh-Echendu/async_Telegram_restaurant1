@@ -4,6 +4,7 @@ from .logger_config import logger
 
 _client = None
 
+
 HTTP_CONFIG = {
     "REQUEST_TIMEOUT": 15,
     "MAX_RETRIES": 3,

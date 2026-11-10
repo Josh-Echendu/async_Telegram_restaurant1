@@ -261,7 +261,7 @@ class VerifyOTPAPIView(APIView):
 
         # Check membership
         if not RestaurantMembership.objects.filter(
-            user=active_user,
+            customer_user=active_user,
             restaurant__rid=restaurant_id
         ).exists():
             return Response({"error": "User not linked to this restaurant"}, status=status.HTTP_403_FORBIDDEN)
