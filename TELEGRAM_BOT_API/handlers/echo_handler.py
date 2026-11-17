@@ -27,7 +27,7 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         first_name = update.effective_chat.first_name
         await update.message.reply_text(f"Good day {first_name} 😊, to contact us you call us on \n\n CONTACT: +234 906 393 8743.")
 
-    elif text == "🛍️✅💳 Checkout/Pay":
+    elif text == "🛍️ Checkout/Pay":
         user_session = await get_user_session(update.effective_user.id)
         business_type = (user_session.get('business_type') or "").lower()
         service_mode = (user_session.get('service_mode') or "").lower()
@@ -178,8 +178,6 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
         )
 
-
-
     else:
         await start(update, context)      
         
@@ -187,11 +185,13 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def payment_keyboard():
     keyboard = [
         [
+            InlineKeyboardButton("🏦 Bank Transfer", callback_data="bank_transfer"),
+        ],
+
+        [
             InlineKeyboardButton("💵 Cash Payment", callback_data="pay_cash"),
         ],
-        [
-            InlineKeyboardButton("🏦💸💳 Bank/Card Transfer", callback_data="bank_transfer"),
-        ],
+        
         [
             InlineKeyboardButton("🛒💳 POS Payment", callback_data="pay_pos"),
         ]

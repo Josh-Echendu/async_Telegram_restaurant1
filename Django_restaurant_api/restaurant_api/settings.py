@@ -434,6 +434,11 @@ FINCRA_WEBHOOK_SECRET = os.getenv('FINCRA_WEBHOOK_SECRET')
 FINCRA_SECRET_API_KEY = os.getenv('FINCRA_SECRET_API_KEY')
 
 
+SQUAD_SANDBOX_BASE_URL = os.getenv("SQUAD_SANDBOX_BASE_URL", "https://sandbox-api-d.squadco.com")
+SQUAD_SECRET_KEY=os.getenv("SQUAD_SECRET_KEY")
+SQUAD_PUBLIC_KEY=os.getenv("SQUAD_PUBLIC_KEY")
+
+
 
 MONIEPOINT_CONFIG = {
     "BASE_URL": "https://channel.moniepoint.com",

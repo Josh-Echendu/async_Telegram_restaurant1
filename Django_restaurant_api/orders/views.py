@@ -1135,7 +1135,7 @@ class OrderBatchListCreateAPIView(APIView):
                         transaction_type=payment_method,
                         dine_session=dine_session
                     )
-                    save_session_with_unique_reference(session)
+                    # save_session_with_unique_reference(session)
 
         return session, final_amount, None
     
@@ -1166,6 +1166,7 @@ class CheckSessionAPIView(APIView):
         session_id = request.data.get("session_id")
         restaurant_id = request.data.get("restaurant_id")
         platform = (request.data.get("platform") or "").lower()
+        print("request data checksession: ", request.data)
 
         restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
 
@@ -1189,12 +1190,13 @@ class CheckSessionAPIView(APIView):
         # “Find an active session where payment has started for this user and this restaurant”
         session = CheckoutSession.objects.filter(
             # telegram_user=user,
-            session_id=session_id,
+            dine_session__session_id=session_id,
             restaurant=restaurant,
             is_active=True,
             service_mode='dine_in',
             payment_in_progress=True
         ).exists()
+        print("check session: ", session)
 
         return Response({
             "has_active_payment": session

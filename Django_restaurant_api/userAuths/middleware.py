@@ -23,11 +23,15 @@ class OwnerOnboardingMiddleware:
                 '/accounts/',  # allauth urls
                 '/userauths/', 
                 '/static/',
+                '/favicon.ico', # <--- Add this
+
                 reverse('userauths:create_restaurant') # We will create this URL
             ]
             
             # ✅ List comprehension: Returns a list of matching paths (or an empty list)
             matched_paths = [path for path in ignored_paths if request.path.startswith(path)]
+            print("Request Path:", request.path)  # Debugging line
+            print("Matched Paths:", matched_paths)  # Debugging line
             
             # If the list is empty, it means the path was NOT ignored
             if not matched_paths:

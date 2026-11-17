@@ -621,7 +621,6 @@ class DineInOTPSession(models.Model):
     waiter_telegram_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     waiter_username = models.CharField(max_length=255, null=True, blank=True)
     
-
     # OTP fields
     otp_code = models.CharField(max_length=10, null=True, blank=True)
     otp_expires_at = models.DateTimeField(null=True, blank=True)
@@ -689,7 +688,7 @@ class DineInOTPSession(models.Model):
         self.status='verified'
         self.platform=platform
         self.verified_at=timezone.now()
-        self.save(update_fields=['status', 'verified_at', 'user'])
+        self.save(update_fields=['status', 'verified_at', 'user', 'platform'])
     
     def expire(self):
         """Expire the session"""

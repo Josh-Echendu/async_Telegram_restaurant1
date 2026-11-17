@@ -279,7 +279,9 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     elif data == "bank_transfer":
         user_id = update.effective_user.id
-        
+
+        user_session = await get_user_session(user_id)
+        restaurant_id = user_session.get('current_rid')
         redis_key = f"telegram_dine_user_session:{restaurant_id}:{user_id}"
         data = await redis_client.get(redis_key)
         

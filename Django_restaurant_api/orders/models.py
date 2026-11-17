@@ -23,12 +23,7 @@ PAYMENT_STATUS_CHOICES = (
     ('paid', 'Paid'),
 )
 
-TRANSACTION_TYPE = (
-    ('cash', 'CASH'),
-    ('pos', 'POS'),
-    ('card', 'CARD'),
-    ('transfer', 'Transfer'),
-)
+
 
 def product_image_path(instance, filename):
     category_title = instance.category.title if instance.category else "uncategorized"
@@ -202,7 +197,7 @@ class Cart(models.Model):
     def multiply_price(self):
         return self.product.price * self.quantity
 
-    def str(self):
+    def __str__(self):
         return f'{self.telegram_user} | {self.product.title} | {self.quantity}'
 
 
@@ -217,10 +212,15 @@ PLATFORM_CHOICES = (
 )
 
 BANK_CHOICES = (
-    ('opay', 'OPay'),
-    ('palmpay', 'PalmPay'),
     ('vpay', 'Vpay'),
-    ('moniepoint', 'Moniepoint'),
+    ('gtb', 'GTB'),
+)
+
+TRANSACTION_TYPE = (
+    ('cash', 'CASH'),
+    ('pos', 'POS'),
+    ('card', 'CARD'),
+    ('transfer', 'Transfer'),
 )
 
 class CheckoutSession(models.Model):
@@ -269,7 +269,6 @@ class CheckoutSession(models.Model):
 
     service_mode = models.CharField(max_length=20, choices=SERVICE_MODE_CHOICES, help_text="Service mode for this checkout session", db_index=True)
     platform = models.CharField(max_length=100, choices=PLATFORM_CHOICES, null=True, blank=True, help_text="platform used for this checkout session", db_index=True)
-    room_number = models.CharField(max_length=255, blank=True, null=True)
 
     # For Delivery (only used when service_mode='delivery')
     delivery_full_name = models.CharField(max_length=255, null=True, blank=True)

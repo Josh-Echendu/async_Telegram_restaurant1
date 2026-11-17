@@ -397,7 +397,7 @@ class RequestJoinTableAPIView(APIView):
         platform = (request.data.get('platform') or "").lower()
         idempotency_key = request.data.get('idempotency_key')  # ✅ ADD THIS
 
-        # 🔥 SMART FALLBACK: If no token in request, get from Redis
+        # 🔥 SMART FALLBACK: If no token in request, get from Redis i.e request from browser, i.e no session_token
         if session_token is None:
             session_token_bytes = redis_client.get(f"user_session_token:{restaurant_id}:{user_id}")
             if session_token_bytes:
@@ -405,7 +405,7 @@ class RequestJoinTableAPIView(APIView):
                 print("session token: ", session_token)
 
         else:
-            # 🔐 INTERNAL SECURITY
+            # 🔐 INTERNAL SECURITY for request from telegram/whatsapp i.e session_token is sent from request
             api_key = request.headers.get("X-INTERNAL-API-KEY")
             if api_key != settings.INTERNAL_API_KEY:
                 return Response({"error": "unauthorized"}, status=403)

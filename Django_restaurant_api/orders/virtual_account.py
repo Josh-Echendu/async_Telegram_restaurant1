@@ -9,7 +9,7 @@ INITIATE_DVA_ENDPOINT = f"{SQUAD_SANDBOX_BASE_URL}/virtual-account/initiate-dyna
 API_SECRET_KEY = "sandbox_sk_1446c0d02f3e20570f47a6c9297a3c149fc635c5946a"
 
 
-def initiate_dynamic_virtual_account(amount, merchant_reference, duration, email, max_retries=5):
+def initiate_dynamic_virtual_account(amount, merchant_reference: str, duration, email, max_retries=5):
     print("initiating dva...")
 
     payload = {
@@ -90,7 +90,7 @@ def initiate_dynamic_virtual_account(amount, merchant_reference, duration, email
 
 # resp = initiate_dynamic_virtual_account(
 #     amount=500000,
-#     transaction_ref="transaction_ref_1",
+#     merchant_reference="transaction_ref_123345678hjfklsds",
 #     duration=600,
 #     email="test@email.com"
 # )

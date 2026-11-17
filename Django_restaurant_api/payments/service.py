@@ -28,28 +28,37 @@ def generate_transaction_reference(order_id):
 
 import math
 
+
 def calculate_payment_amounts(subtotal, service_mode, restaurant):
     delivery_fee = Decimal(str(restaurant.delivery_fee)) if restaurant.delivery_fee else Decimal('0.00')
+
+    # 1. Calculate VAT and round to 2 decimal places (standard financial rounding)
+    vat = (subtotal * Decimal('0.075')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+    # 2. Grand Total (keep as exact Decimal)
+    if service_mode == 'delivery':
+        grand_total = subtotal + vat + delivery_fee
+    else:
+        grand_total = subtotal + vat
+
+    # 3. Transfer Fee: 0.25% of grand total, capped at ₦1,000
+    transfer_fee_raw = grand_total * Decimal('0.0025')
+    transfer_fee = math.ceil(min(transfer_fee_raw, Decimal('1000.00')))  # Ceil to whole number first
+    transfer_total = grand_total + Decimal(transfer_fee)
     
-    vat = subtotal * Decimal('0.075')
-    vat_rounded = math.ceil(vat.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
-    grand_total = (subtotal + vat_rounded + delivery_fee).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) if service_mode == 'delivery' else (subtotal + vat_rounded).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-    
-    transfer_fee = Decimal('100.00')
-    transfer_total_raw = grand_total + transfer_fee
-    transfer_total = Decimal(str(math.ceil(float(transfer_total_raw))))
-    
-    card_fee_raw = math.ceil(grand_total * Decimal('0.015'))
-    card_total_raw = grand_total + card_fee_raw
-    card_total = Decimal(str(math.ceil(float(card_total_raw))))
+    # 4. Card Fee: 1.5%
+    card_fee_raw = grand_total * Decimal('0.015')
+    card_fee = math.ceil(card_fee_raw)  # Ceil to whole number first
+    card_total = grand_total + Decimal(card_fee)
     
     return {
-        'vat': vat_rounded,
+        'total_price': subtotal,
+        'vat': vat,
         'grand_total': grand_total,
-        'transfer_fee': transfer_fee,
-        'transfer_total': transfer_total,
-        'card_fee': card_fee_raw,
-        'card_total': card_total,
+        'transfer_fee': transfer_fee,        # e.g., 19 (whole Naira)
+        'transfer_total': math.ceil(transfer_total),  # 7544
+        'card_fee': card_fee,                # e.g., 113 (whole Naira)
+        'card_total': math.ceil(card_total), # 7638
     }
 
 def pos_payment_amounts(subtotal):
