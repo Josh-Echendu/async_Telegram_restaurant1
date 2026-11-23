@@ -581,6 +581,11 @@ class RestaurantMembership(models.Model):
 # 👉 ❌ No dine-in
 
 
+PLATFORM_CHOICES = (
+    ('whatsapp', 'Whatsapp App'),
+    ('telegram', 'Telegram App'),
+
+)
 class DineInOTPSession(models.Model):
     """
     Production-grade OTP session for restaurant dine-in verification
@@ -588,14 +593,8 @@ class DineInOTPSession(models.Model):
     STATUS_CHOICES = (
         ('pending', 'Waiting for waiter'),
         ('verified', 'Customer verified'),
-        ('expired', 'OTP expired'),
+        ('expired', 'Expired'),
         ('cancelled', 'Cancelled by waiter'),
-    )
-
-    PLATFORM_CHOICES = (
-        ('whatsapp', 'Whatsapp App'),
-        ('telegram', 'Telegram App'),
-
     )
 
     # Core fields
@@ -637,7 +636,7 @@ class DineInOTPSession(models.Model):
     class Meta:
         
         indexes = [
-            models.Index(fields=['restaurant', 'status']),
+            models.Index(fields=['session_id']),
             models.Index(fields=['user', 'restaurant', 'status']),
         ]
 
@@ -741,6 +740,9 @@ class DineInSessionParticipant(models.Model):
     session = models.ForeignKey(DineInOTPSession, on_delete=models.CASCADE, related_name='participants', db_index=True)
     user = models.ForeignKey('userAuths.TelegramUser', on_delete=models.CASCADE, db_index=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
+    platform = models.CharField(max_length=20, choices=PLATFORM_CHOICES, null=True, blank=True, 
+        help_text='The participant platform app'
+    )
     requested_at = models.DateTimeField(auto_now_add=True)
     resolved_at = models.DateTimeField(null=True, blank=True)
     removed_at = models.DateTimeField(null=True, blank=True)

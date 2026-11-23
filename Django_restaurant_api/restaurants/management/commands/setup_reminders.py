@@ -39,28 +39,3 @@ class Command(BaseCommand):
             obj.save()
 
         self.stdout.write(self.style.SUCCESS("Reminder setup ensured"))
-
-
-
-
-
-
-
-# class Command(BaseCommand):
-#     def handle(self, *args, **kwargs):
-
-#         schedule, _ = CrontabSchedule.objects.get_or_create(
-#             minute='0',
-#             hour='12',
-#             day_of_week='sat'
-#         )
-#         TASK_NAME = "weekly_reminder_restaurants"
-#         PeriodicTask.objects.get_or_create(
-#             crontab=schedule,
-#             name=TASK_NAME,
-#             task='orders.tasks.send_weekly_reminder',
-#             args=json.dumps([]),
-#             enabled=True
-#         )
-
-#         self.stdout.write(self.style.SUCCESS("Reminder setup done"))

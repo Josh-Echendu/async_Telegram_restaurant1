@@ -235,7 +235,7 @@ DATABASES = {
         "PASSWORD": os.getenv("DB_PASSWORD"),
         "HOST": os.getenv("DB_HOST"),
         "PORT": os.getenv("DB_PORT"),
-        "CONN_MAX_AGE": 1200, # 👉 Django will keep a database connection open for 10 minutes instead of opening a new one for every request.
+        "CONN_MAX_AGE": 1200, # 👉 Django will keep a database connection open for 20 minutes instead of opening a new one for every request.
     }
 }
 
@@ -428,52 +428,7 @@ VPAY_WEBHOOK_SECRET = os.getenv('VPAY_WEBHOOK_SECRET')
 VPAY_DOMAIN = 'live'  # or 'sandbox'
 
 
-# Fincra Settings
-FINCRA_PUBLIC_API_KEY = os.getenv('FINCRA_PUBLIC_API_KEY')
-FINCRA_WEBHOOK_SECRET = os.getenv('FINCRA_WEBHOOK_SECRET')
-FINCRA_SECRET_API_KEY = os.getenv('FINCRA_SECRET_API_KEY')
-
-
 SQUAD_SANDBOX_BASE_URL = os.getenv("SQUAD_SANDBOX_BASE_URL", "https://sandbox-api-d.squadco.com")
 SQUAD_SECRET_KEY=os.getenv("SQUAD_SECRET_KEY")
 SQUAD_PUBLIC_KEY=os.getenv("SQUAD_PUBLIC_KEY")
 
-
-
-MONIEPOINT_CONFIG = {
-    "BASE_URL": "https://channel.moniepoint.com",
-    "CLIENT_ID": os.getenv("CLIENT_ID"),
-    "CLIENT_SECRET": os.getenv("CLIENT_SECRET"),
-    "AUTH_ENDPOINT": "/v1/auth",
-    "TRANSACTION_ENDPOINT": "/v1/transactions",
-    "STATUS_ENDPOINT": "/v1/transactions/merchants/{merchant_reference}",
-    
-    # Production tuning
-    "REQUEST_TIMEOUT": 15,           # seconds - HTTP request timeout
-    "TOKEN_REFRESH_BUFFER": 300,     # refresh token 5 minutes before expiry
-    "POLL_MAX_ATTEMPTS": 20,         # max status check attempts
-    "POLL_INTERVAL": 5,              # seconds between polls
-    "POLL_TIMEOUT": 120,             # total seconds before giving up
-    
-    # Retry config
-    "MAX_RETRIES": 3,
-    "RETRY_BACKOFF_FACTOR": 0.5,     # exponential backoff multiplier
-    "RETRY_STATUSES": [429, 500, 502, 503, 504],  # statuses to retry on
-}
-
-
-VPAY_CONFIG = {
-    "BASE_URL": "https://kola.vpay.africa",
-    "PUBLIC_KEY": os.getenv("VPAY_LIVE_PUBLIC_KEY"),
-    "USERNAME": os.getenv("VPAY_USERNAME"),
-    "PASSWORD": os.getenv("VPAY_PASSWORD"),
-    
-    # Re-query token caching
-    "ACCESS_TOKEN_CACHE_KEY": "vpay:access_token",
-    
-    # HTTP settings
-    "REQUEST_TIMEOUT": 15,
-    "MAX_RETRIES": 3,
-    "RETRY_BACKOFF_FACTOR": 0.5,
-    "RETRY_STATUSES": [429, 500, 502, 503, 504],
-}

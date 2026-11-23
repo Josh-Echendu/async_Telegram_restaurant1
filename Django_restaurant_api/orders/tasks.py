@@ -22,7 +22,7 @@ from django.db.models import OuterRef, Subquery, Sum, Value, F
 from django.core.cache import cache
 from pywa import WhatsApp  # ← synchronous version
 from pywa.types import Button
-from payments.tasks import requery_transaction
+from payments.tasks import reconcile_pending_payments
 
 import logging
 logger = logging.getLogger(__name__)
@@ -39,17 +39,7 @@ def at_start(sender, **kwargs):
     """Runs immediately when Celery worker starts."""
     # retry_unsent_orders_notifications.delay()
     # retry_unsent_payment_notifications.delay()
-    # requery_transaction.delay()
-
-
-# task to be executed in 5 minutes
-@shared_task
-def run_retry_jobs():
-    pass
-    # retry_unsent_orders_notifications.delay()
-    # retry_unsent_payment_notifications.delay()
-    # requery_transaction.delay()
-
+    # reconcile_pending_payments.delay()
 
 # ---------------------------
 # Main retry task: pushes tasks in bulk
@@ -57,22 +47,27 @@ def run_retry_jobs():
 @shared_task(bind=True, max_retries=3)
 def retry_unsent_payment_notifications(self):
     try:
-        # Fetch all pending sessions
-        pending_sessions = CheckoutSession.objects.filter(
-            payment_status="paid",
-            notification_sent=False
-        ).only('id')
+        # 1. Fetch only IDs lazily (Saves memory)
+        pending_sessions = (
+            CheckoutSession.objects.filter(
+                payment_status="paid",
+                notification_sent=False
+            )
+            .values_list('id', flat=True)
+            .iterator(chunk_size=100) 
+        )
 
-        if not pending_sessions.exists():
+        task_count = 0
+        
+        # 2. Loop and push to Redis one by one
+        for session_id in pending_sessions:
+            send_receipt_safe.delay(session_id)
+            task_count += 1
+
+        if task_count == 0:
             logger.info("No pending sessions to retry.")
-            return
-
-        # Create a group of tasks for all pending sessions
-        tasks_group = group(send_receipt_safe.s(session.id) for session in pending_sessions)
-
-        # Push all tasks to the broker at once
-        tasks_group.apply_async()
-        logger.info(f"Pushed {pending_sessions.count()} send_receipt_safe tasks to workers.")
+        else:
+            logger.info(f"✅ Pushed {task_count} send_receipt_safe tasks to workers one by one.")
 
     except Exception as exc:
         # This handles errors pushing tasks to the broker
@@ -80,19 +75,21 @@ def retry_unsent_payment_notifications(self):
         if self.request.retries < 3:
             raise self.retry(exc=exc, countdown=min(2 ** self.request.retries, 60))
         
-
+        
 @shared_task
 def retry_unsent_orders_notifications():
-    """
-    Find orders that haven't been sent to kitchen or user,
-    and queue them for notification.
-    """
+
+    # 👇 OPTIMIZED: No model instantiation, fetches exactly 3 columns
     unsent_orders = OrderBatch.objects.filter(
         Q(notified_kitchen=False) | Q(notified_user=False)
-    ).only("bid", "telegram_user__telegram_id")
+    ).values_list('restaurant__rid', 'bid', 'telegram_user__telegram_id')
 
-    for order in unsent_orders:
-        send_order_notifications.delay(order.restaurant.rid, order.bid, order.telegram_user.telegram_id)
+    for rid, bid, telegram_id in unsent_orders:
+        
+        # Skip if there's no telegram ID (e.g., WhatsApp users where ID is on a different field)
+        if telegram_id:
+            send_order_notifications.delay(rid, bid, telegram_id)
+
 
 
 # -----------------------------------------
@@ -107,39 +104,35 @@ def retry_unsent_orders_notifications():
 
 @shared_task(bind=True)
 def send_order_notifications(self, rid, order_bid, telegram_id):
-    """
-    Sends messages to kitchen and user.
-    Retries automatically.
-    Only notifies user after FINAL failure.
-    """
-
-    # 1. THE SHORT LOCK: Check and update status immediately
     try:
         with transaction.atomic():
-            # select_related must come BEFORE .get()
+            
+            # 👇 OPTIMIZED: Pre-load all relations and items into memory
             order = (
                 OrderBatch.objects
                 .select_for_update()
+                .select_related('restaurant', 'telegram_user', 'checkout_session')
+                .prefetch_related('items__product')
                 .get(bid=order_bid, restaurant__rid=rid)
             )
 
             if order.notified_kitchen and order.notified_user:
                 return 
 
-            # Create a 'snapshot' of the data we need for the network call
-            # This allows us to work even after the lock is released
+            # Now this holds the fully loaded object with all relations
             order_data = order 
             
     except OrderBatch.DoesNotExist:
         return
 
-    # 2. THE NETWORK CALL: Outside the lock
+    # 2. THE NETWORK CALL: Outside the lock (Fast!)
     try:
         _send_order_notifications(order_data, telegram_id)
     except Exception as exc:
         if self.request.retries < 5:
             logger.info(f"Retrying order {order_bid} ({self.request.retries + 1}/5)...")
             raise self.retry(exc=exc, countdown=3)
+
 
 # -----------------------------------------
 # 4️⃣ Sync helper
@@ -151,39 +144,38 @@ def _send_order_notifications(order, telegram_id):
     kitchen_lock = f"lock_kitchen_{order.bid}"
 
     if not order.notified_kitchen:
-        if cache.add(kitchen_lock, "locked", timeout=60): # Increased to 60s for 3 attempts
+
+        # 👇 If the key does NOT exist: It creates the key, sets the value, sets the timer, and returns True.
+        # 👇 If the key ALREADY exists: It does absolutely nothing to the key. It just returns False.
+        kitchen_lock_acquired = cache.add(kitchen_lock, "locked", timeout=60)
+        
+        if kitchen_lock_acquired:
             try:
-                for i in range(3):
-                    try:
-                        send_to_kitchen_for_celery(order, TOKEN)
-                        order.notified_kitchen = True
-                        order.save(update_fields=["notified_kitchen"])
-                        break 
-                    except Exception as e:
-                        if i == 2: raise  # Re-raise on last attempt
+                send_to_kitchen_for_celery(order, TOKEN)
+                order.notified_kitchen = True
+                order.save(update_fields=["notified_kitchen"])
             finally:
-                cache.delete(kitchen_lock) # Released ONLY after the loop finishes
+                cache.delete(kitchen_lock)
         else:
             logger.info(f"Kitchen notification for {order.bid} is locked by another worker.")
 
     # --- SECTION 2: USER ---
     user_lock = f"lock_user_{order.bid}"
+    
     if not order.notified_user:
-        if cache.add(user_lock, "locked", timeout=60):
+        
+        # 👇 Same here for the user lock
+        user_lock_acquired = cache.add(user_lock, "locked", timeout=60)
+        
+        if user_lock_acquired:
             try:
-                for i in range(3):
-                    try:
-                        send_user_message_for_celery(order, telegram_id, TOKEN)
-                        order.notified_user = True
-                        order.save(update_fields=["notified_user"])
-                        break
-                    except Exception as e:
-                        if i == 2: raise
+                send_user_message_for_celery(order, telegram_id, TOKEN)
+                order.notified_user = True
+                order.save(update_fields=["notified_user"])
             finally:
                 cache.delete(user_lock)
         else:
-            logger.info(f"User notification for {order.bid} is locked by another worker.")
-
+            logger.info(f"User notification for {order.bid} is locked by another worker.")   
 
 # -----------------------------------------
 # 5️⃣ Telegram helpers
@@ -191,11 +183,15 @@ def _send_order_notifications(order, telegram_id):
 def send_to_kitchen_for_celery(order, TOKEN):
     bot = Bot(token=TOKEN)
 
+    # 👇 OPTIMIZATION 1: Evaluate the items ONCE into a list
+    items = list(order.items.all())
+    
+    # 👇 OPTIMIZATION 2: Format numbers nicely (e.g., 5,000.00)
     lines = [
-        f"{item.quantity}X - {item.product.title} - ₦{item.price * item.quantity}"
-        for item in order.items.all()
+        f"{item.quantity}X - {item.product.title} - ₦{(item.price * item.quantity):,.2f}"
+        for item in items
     ]
-    total = sum(item.price * item.quantity for item in order.items.all())
+    total = sum(item.price * item.quantity for item in items)
     
     service_mode = order.checkout_session.service_mode.lower() if order.checkout_session.service_mode else None
     
@@ -209,23 +205,15 @@ def send_to_kitchen_for_celery(order, TOKEN):
     
     # 🔥 Add mode-specific information
     if service_mode == "dine_in":
-        
-        # Check if this is a hotel order (room service)
-        if order.restaurant.business_type == 'hotel':
-            kitchen_text += f"🚪 Room Number: {order.checkout_session.room_number}\n\n"
-        else:
-            # Regular dine-in: Add table number
-            kitchen_text += f"📋 Table Number: {order.dine_in_table_number}\n\n"
+        kitchen_text += f"📋 Table Number: {order.dine_in_table_number}\n\n"
     
     elif service_mode == "delivery":
-        
-        # Delivery: Add delivery info, NO table number
         kitchen_text += (
             f"🚚 Delivery Details\n"
             f"   👤 Name: {order.checkout_session.delivery_full_name}\n"
             f"   📞 Phone: {order.checkout_session.delivery_phone}\n"
             f"   📍 Address: {order.checkout_session.delivery_address}\n"
-            f"    payment status: {order.checkout_session.payment_status}\n\n"
+            f"   💳 Payment: {order.checkout_session.payment_status.upper()}\n\n"
         )
 
         if order.checkout_session.delivery_landmark:
@@ -237,7 +225,7 @@ def send_to_kitchen_for_celery(order, TOKEN):
     # Add items and total
     kitchen_text += (
         f"📦 Items:\n" + "\n".join(lines) +
-        f"\n\n——————————\n*Total: ₦{total}*\n\n"
+        f"\n\n——————————\n*Total: ₦{total:,.2f}*\n\n"
         "⏳ Status: Pending"
     )
         
@@ -247,63 +235,53 @@ def send_to_kitchen_for_celery(order, TOKEN):
         "delivery": order.restaurant.delivery_chat_id
     }
 
-    # Get the correct chat ID based on service mode
     chat_id = chat_ids.get(service_mode)
 
     if not chat_id:
         logger.error(f"No chat ID configured for service mode: {service_mode}")
         return
 
-    # Add delivery-specific button if needed
+    # 👇 OPTIMIZATION 3: Dynamically select the keyboard, then send the message ONCE
     if service_mode == "delivery":
-        delivery_kitchen_keyboard = [
-            [
-                InlineKeyboardButton("🚚 Mark as Out for Delivery", callback_data=f"out_for_delivery_{order.bid}_{order.restaurant.rid}")
-            ]
-        ]
-        
-        # Send the message
-        bot.send_message(
-            chat_id=chat_id,
-            text=kitchen_text,
-            reply_markup=InlineKeyboardMarkup(delivery_kitchen_keyboard)
-        )
-        return
+        reply_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🚚 Mark as Out for Delivery", callback_data=f"out_for_delivery_{order.bid}_{order.restaurant.rid}")]
+        ])
+    else:
+        reply_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("⏳🔄 Processing", callback_data=f"processing_{order.bid}_{order.restaurant.rid}")]
+        ])
 
-    kitchen_keyboard = [
-        [
-            InlineKeyboardButton("⏳🔄 Processing", callback_data=f"processing_{order.bid}_{order.restaurant.rid}"),
-        ]
-    ]
-
-    # Send the message
+    # Send the message (ONLY ONCE)
     bot.send_message(
         chat_id=chat_id,
         text=kitchen_text,
-        reply_markup=InlineKeyboardMarkup(kitchen_keyboard)
+        reply_markup=reply_markup
     )
-    
+
 
 def send_user_message_for_celery(order, telegram_id, TOKEN):
-
     """
     Send order confirmation to Telegram or WhatsApp.
-    This function is synchronous, so it works naturally inside Celery.
     """
-
+    
+    # 👇 OPTIMIZATION 1: Evaluate queryset once
+    items = list(order.items.all())
+    
     lines = []
-    total_price = sum(Decimal(item.price) * item.quantity for item in order.items.all())
+    total_price = Decimal('0.00')
 
-    for item in order.items.all():
+    # 👇 OPTIMIZATION 2: Single loop does both math and text generation
+    for item in items:
         subtotal = Decimal(item.price) * item.quantity
-        lines.append(
-            f"{item.quantity}X - {item.product.title} - ₦{subtotal:,}"
-        )
+        total_price += subtotal
+
+        # 👇 OPTIMIZATION 3: Consistent formatting (:,.2f)
+        lines.append(f"{item.quantity}X - {item.product.title} - ₦{subtotal:,.2f}")
 
     summary = (
         "🧾 *Your New Order Summary*\n\n"
         + "\n".join(lines)
-        + f"\n\n——————————\n*Total: ₦{total_price:,}*\n\n"
+        + f"\n\n——————————\n*Total: ₦{total_price:,.2f}*\n\n"
         + "🍽️ Order sent to the kitchen! 🎉🎉🎉\n\n"
         + "What would you like to do next?"
     )
@@ -334,13 +312,11 @@ def send_user_message_for_celery(order, telegram_id, TOKEN):
             return
 
         try:
-            # Use the synchronous pywa client
             wa = WhatsApp(
                 phone_id=order.restaurant.whatsapp_phone_number_id,
                 token=order.restaurant.whatsapp_access_token,
             )
 
-            # ✅ SIMPLE TEXT BUTTONS (THIS WORKS WITH PYWA)
             buttons = keyboard_button(order.restaurant)
 
             wa.send_message(
@@ -352,16 +328,13 @@ def send_user_message_for_celery(order, telegram_id, TOKEN):
             logger.info(f"WhatsApp notification sent to {whatsapp_id}")
 
         except Exception as e:
-            logger.exception(
-                f"Failed to send WhatsApp notification to {whatsapp_id}: {e}"
-            )
+            logger.exception(f"Failed to send WhatsApp notification to {whatsapp_id}: {e}")
 
     # ==========================================================
     # UNKNOWN PLATFORM
     # ==========================================================
     else:
         logger.warning(f"Unsupported platform: {platform}")
-
 
 
 def keyboard_button(restaurant):
@@ -421,186 +394,6 @@ def keyboard_button(restaurant):
     return buttons
 
 
-@shared_task(bind=True, soft_time_limit=200, max_retries=3)
-def process_squad_webhook(self, payload):
-    print("Processing webhook:", payload)
-
-    # convert transaction status to lowercase
-    status = payload.get("transaction_status", "").lower()
-    print("testing status....: ", status)
-    merchant_ref = payload.get("merchant_reference")
-
-    try:
-        session = CheckoutSession.objects.filter(
-            merchant_reference=merchant_ref
-        ).only("id").first()
-
-        if not session:
-            logger.warning("Session not found for %s", merchant_ref)
-            return
-        
-        if session.payment_status == "paid":
-            logger.info("Amount already processed %s and %s ", session.payment_status, session.amount_received)
-            # handle_success(session, payload)
-            return
-
-        handlers = {
-            "success": handle_success,
-            "mismatch": handle_mismatch,
-            "expired": handle_expired,
-        }
-
-        loggings = {
-            "success": lambda: logger.info("Payment successful for %s", merchant_ref),
-            "mismatch": lambda: logger.info("Payment mismatch for %s", merchant_ref),
-            "expired": lambda: logger.info("Payment expired for %s", merchant_ref),
-        }
-
-        handler = handlers.get(status)
-
-        if not handler:
-            logger.warning("Unknown status %s", status)
-            return
-        
-        loggings.get(status, lambda: None)()
-        handler(session.id, payload)
-
-    except SoftTimeLimitExceeded:
-        logger.warning(f"Soft time limit exceeded for merchant_ref {merchant_ref}, retrying...")
-        raise self.retry(exc=SoftTimeLimitExceeded(), countdown=1)
-
-    except Exception as exc:
-
-        logger.error(f"Failed to send receipt for merchant_ref {merchant_ref} for ({self.request.retries + 1}...: {exc}")
-        if self.request.retries >= 3:
-            logger.error(f"Max retries reached for {session.id}")
-            return
-        raise self.retry(exc=exc, countdown=min(2 ** self.request.retries, 3600))
-    
-
-    
-def handle_success(session_id, payload):
-
-    with transaction.atomic():
-        session = CheckoutSession.objects.select_for_update().filter(id=session_id).first()   
-        
-        if not session:
-            logger.info("no session in handle_success for session_id: %s", session_id)
-            return 
-        
-        if session.payment_status == "paid":
-            logger.info("already paid for merchant_reference : %s......", payload.get("merchant_reference"))
-            return
-
-        amount_received = int(Decimal(payload.get("amount_received", "0")))
-        
-        if amount_received != session.expected_amount:
-            merchant_ref = payload.get("merchant_reference")
-
-            logger.warning("Amount mismatch: %s vs %s merchant_ref: %s", amount_received, session.expected_amount, merchant_ref)
-            return 
-        
-        paid_date = parser.isoparse(payload.get("date"))
-
-        session.payment_status = "paid"
-        session.amount_received = amount_received
-        session.paid_at = paid_date
-        session.is_active = False
-        session.payment_in_progress = False
-        session.webhook_payload = payload
-        session.save()
-        logger.info("saved payment status for merchant_refrence %s as PAID: ",  session.merchant_reference)
-
-        # 9️⃣ Where You Should Use on_commit()
-        # Use on_commit() whenever you do external actions after database updates.
-        # on_commit() means: “Run this function only after the database transaction successfully saves to the database.”
-        on_commit(lambda: send_receipt_safe.delay(session.id)) # The lambda (function) won’t run until the transaction is fully committed.
-        return
-
-
-def handle_expired(session_id, payload=None):
-    with transaction.atomic():
-        
-        session = CheckoutSession.objects.select_for_update().filter(id=session_id).first()    
-        
-        if not session:
-            logger.info("no session in handle_success for session_id: %s", session_id)
-            return 
-        
-        if session.payment_status == "paid":
-            logger.info("already paid for merchant_reference : %s......", payload.get("merchant_reference"))
-            return
-        
-        key = f"{uuid.uuid4().hex}"
-        merchant_reference = f"REF-{key}-{session.telegram_user.telegram_id}"
-        
-        response = initiate_dynamic_virtual_account(
-            amount=int(session.expected_amount * 100),
-            merchant_reference=merchant_reference,
-            duration=1800,
-            email='echendujosh@gmail.com'
-        )
-        
-        if response.get("success"):
-            virtual_account_data = response.get('data')
-
-            # parse Squad's expires_at string into datetime
-            expires_at = parser.isoparse(virtual_account_data['expires_at'])  # parser.isoparse(result['expires_at']) converts that string into a Python datetime object.
-
-            session.expected_amount = int(Decimal(virtual_account_data['expected_amount']))
-            session.merchant_reference = virtual_account_data['transaction_reference']
-            session.va_acct_number = virtual_account_data['account_number']
-            session.va_bank = virtual_account_data['bank']
-            session.va_expiry = expires_at
-            session.payment_in_progress = True
-            session.save() 
-
-            on_commit(lambda: send_account_details_to_user(session, virtual_account_data))
-
-        return
-
-def handle_mismatch(session_id, payload):
-
-    with transaction.atomic():
-
-        session = CheckoutSession.objects.select_for_update().filter(id=session_id).first()    
-
-        if not session:
-            logger.info("no session in handle_success for session_id: %s", session_id)
-            return 
-        
-        if session.payment_status == "paid":
-            logger.info("already paid for merchant_reference : %s......", payload.get("merchant_reference"))
-            return
-        
-        if session.va_expiry and session.va_expiry < timezone.now():
-            handle_expired(session, payload)
-            return
-
-        on_commit(lambda: mismatch_message.delay(session.telegram_user.telegram_id))
-
-
-@shared_task(bind=True, soft_time_limit=200, max_retries=3)
-def mismatch_message(self, telegram_id, TOKEN):
-    bot = Bot(token=TOKEN)
-    try:
-        bot.send_message(
-            chat_id=telegram_id,
-            text="⚠️ Payment amount mismatch. Your transfer was reversed. Try repaying"
-        )
-    
-    except SoftTimeLimitExceeded:
-        logger.warning(f"Soft time limit exceeded for session {telegram_id}, retrying...")
-        raise self.retry(exc=SoftTimeLimitExceeded(), countdown=1)
-
-    except Exception as exc:
-        logger.error(f"Telegram send failed {telegram_id}: {exc}")
-        if self.request.retries >= 3:
-            logger.error(f"Max retries reached for telegram {telegram_id}")
-            return
-        raise self.retry(exc=exc, countdown=min(2 ** self.request.retries, 3600))
-
-
 # ---------------------------
 # Worker task: handles sending receipt
 # ---------------------------
@@ -648,40 +441,6 @@ def send_receipt_to_user(session):
             caption="🎉 Your payment has been received! Thank you for choosing our service! 🍽️😊",
             photo=input_file
         )
-
-def send_account_details_to_user(session, virtual_account_data):
-
-    # Define the new buttons you want to show
-    keyboard = [
-            [InlineKeyboardButton("Back ⬅️", callback_data='back_to_payment_menu')]
-        ]
-
-    bank = virtual_account_data.get('bank')
-    bank_account_name = virtual_account_data.get('account_name') or "FORKCO"
-    bank_account_number = virtual_account_data.get('account_number')
-
-    account_info = (
-        f"🏦 Bank: <b>{bank}</b>\n\n"
-        f"🔢 Account Number: <code>{bank_account_number}</code>\n\n"
-        f"👤 Account Name: <b>{bank_account_name}</b>"
-    )
-
-    token = session.restaurant.get_bot_token()
-    bot = Bot(token=token)
-    try:
-        bot.send_message(
-            chat_id=session.telegram_user.telegram_id,
-            text=f"⚠️ <b>Account number Expired. Your transfer was reversed.</b>\n\n"
-                f"📝 <b>Account Details</b>\n\n"
-                f"Please make your payment to the following account:\n\n"
-                f"{account_info}\n\n"
-                f"💡 Tap and hold the account number to copy.",
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        logger.error("Telegram send failed: %s", e)
-
 
 
 

@@ -12,8 +12,22 @@ class RestaurantMembershipAdmin(admin.ModelAdmin):
     list_display = ['restaurant', 'user', 'is_active', 'date_joined']
 
 class DineInOTPSessionAdmin(admin.ModelAdmin):
-    list_display = ['restaurant', 'user__username', 'table_number', 'waiter_username']
+    list_display = ['restaurant', 'user__username', 'status', '', 'table_number', 'waiter_username']
 
+
+class DineInOTPSessionAdmin(admin.ModelAdmin):
+    list_display = ['restaurant', 'user__username', 'status', 'get_service_mode', 'table_number', 'waiter_username']
+
+    def get_service_mode(self, obj):
+        # Assuming the OneToOne field is named `restaurant` or similar
+        # Adjust the accessor to match your actual field name
+        if obj.checkout_session:
+            return obj.checkout_session.service_mode
+        return "-"
+    get_service_mode.short_description = "checkout Service Mode"
+    get_service_mode.admin_order_field = 'checkout_session__service_mode'  # enables sorting
+
+    
 class DineInSessionParticipantAdmin(admin.ModelAdmin):
     list_display = ['session__restaurant', 'user__username', 'status', 'session__table_number']
 

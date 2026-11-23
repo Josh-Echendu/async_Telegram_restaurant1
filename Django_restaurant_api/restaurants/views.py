@@ -477,7 +477,7 @@ class RequestJoinTableAPIView(APIView):
                     }, status=200)
                 
                 participant = DineInSessionParticipant.objects.create(
-                    session=session, user=active_user, status='pending'
+                    session=session, user=active_user, status='pending', platform=platform
                 )
 
                 # ✅ Single key with full payload — status + session_id + table_number

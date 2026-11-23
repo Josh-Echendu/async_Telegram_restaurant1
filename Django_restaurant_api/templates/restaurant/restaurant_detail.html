@@ -10,10 +10,10 @@
   {% csrf_token %}
   <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
   
+  <!-- After Alpine script, ADD: -->
+  <script defer src="{% static 'js/squad-payment.js' %}"></script>
 
-  <!-- Remove the VPay script and add this for fincra -->
-  <script src="https://unpkg.com/@fincra-engineering/checkout@2.2.0/dist/inline.min.js"></script>
-  
+
   <script>
       let tg = null;
       let user = null;
@@ -1401,78 +1401,43 @@
   },
 
 
-  get grandTotal() {
-      return Math.ceil(this.cartTotal + this.cartTotal * 0.075);
-  },
-
-  get transferFee() {
-      return 100;
-  },
-
-  get cardFee() {
-      return Math.ceil(this.grandTotal * 0.015);
-  },
-
-  // Delivery payment computed values
-  get deliveryTransferFee() {
-    return 100;
-  },
-
-  get deliveryCardFee() {
-      return this.priceBreakdown.total * 0.015;
-  },
-
-
-  // ===== DELIVERY VPAY PAYMENT FUNCTIONS =====
-  async deliveryPayWithTransfer() {
-      await this.processDeliveryPayment('transfer');
-  },
-
-  async deliveryPayWithCard() {
-      await this.processDeliveryPayment('card');
-  },
-
-  async processDeliveryPayment(paymentMethod) {
-
+  async payDeliveryWithTransfer() {
       if (this.isSubmittingDelivery) return;
-
       this.isSubmittingDelivery = true;
-      
+
       try {
-          const pathParts = window.location.pathname.split('/').filter(p => p);
-          const restaurantId = pathParts[2];
-          
-          let orderPayload = {
+          const restaurantId = window.location.pathname.split('/').filter(p => p)[2];
+
+          const orderPayload = {
               cart_items: this.cart.map(i => ({ pid: i.pid, quantity: i.quantity })),
               idempotency_key: 'ORD-' + Math.floor(800000 + Math.random() * 200000),
               platform: this.platform,
               mode: 'delivery',
-              payment_method: paymentMethod, // 'transfer' or 'card'
+              payment_method: 'transfer',
               delivery_info: this.deliveryInfo,
           };
-          
+
           if (this.platform === 'telegram') {
               orderPayload.init_data = window.Telegram.WebApp.initData;
           } else {
               orderPayload.user_id = this.userId;
           }
-          
+
           const response = await axios.post(
               `/api/order_batches/${restaurantId}/`,
               orderPayload,
               { timeout: 10000 }
           );
-          
+
           const data = response.data;
-          
+
           if (data.blocked) {
               this.paymentSessionActive = true;
               this.toast = { visible: true, message: '⚠️ You have a pending payment. Complete it before ordering again.' };
               setTimeout(() => this.toast.visible = false, 10000);
-              this.isSubmittingDelivery = false;
               return;
           }
-          
+
           if (data.out_of_stock) {
               this.cart = this.cart.map(item => {
                   if (data.product_ids?.includes(item.pid)) return { ...item, in_stock: false };
@@ -1484,74 +1449,31 @@
               this.showCart = true;
               this.toast = { visible: true, message: '⚠️ Some items are out of stock and have been disabled in your cart.' };
               setTimeout(() => this.toast.visible = false, 10000);
-              this.isSubmittingDelivery = false;
               return;
           }
 
           if (!data.success) {
               throw new Error(data.message || 'Failed to create order');
           }
-          
-          // ===== FINCRA PAYMENT LOGIC =====
-         if (window.Fincra) {
-             const options = {
-                 key: 'pk_test_NmFlODQ4MzdiNTE0YTIzMjJhNDBjODUwOjoxNDMyNDc=', // Fixed from publicKey to key
-                 amount: data.final_amount,
-                 currency: 'NGN',
-                 reference: data.transactionref,
-                 customer: {
-                     name: this.deliveryInfo.firstName + ' ' + this.deliveryInfo.lastName,
-                     email: this.deliveryInfo.email || 'customer@vibeflowtech.com',
-                     phoneNumber: this.deliveryInfo.phone
-                 },
-                 
-                 paymentMethods: ['bank_transfer', 'card'], 
-                 defaultPaymentMethod: paymentMethod === 'transfer' ? 'bank_transfer' : 'card',
-                 feeBearer: 'customer',
 
-                 onSuccess: (fincraResponse) => {
-                     console.log('✅ Payment successful:', fincraResponse);
-                     this.showPricePreview = false;
-                     this.showDeliveryForm = false;
-                     this.showCart = false;
-                     this.clearCart();
-                     this.deliveryInfo = {
-                         firstName: '', lastName: '', phone: '', address: '',
-                         lga: '', state: '', country: 'Nigeria', country_code: 'NG',
-                         landmark: '', specialInstructions: ''
-                     };
-                     
-                     const msg = '🚚 Payment successful! Your order is being prepared.';
-                     
-                     this.toast = { visible: true, message: msg };
-                     setTimeout(() => this.toast.visible = false, 7200);
-                     this.isSubmittingDelivery = false;
-                 },
-                 onClose: () => {
-                     console.log('❌ Payment cancelled.');
-                     this.toast = { visible: true, message: 'Payment cancelled. You can try again.' };
-                     setTimeout(() => this.toast.visible = false, 5000);
-                     this.isSubmittingDelivery = false;
-                 }
-             };
-             
-             // ✅ Calling initialize() automatically opens the Fincra Modal
-             Fincra.initialize(options);
-         } else {
-             throw new Error('Fincra Payment system unavailable');
-         }
-          
+          // Order created — hand off to the shared payment engine
+          await this.$store.payment.start(data.session_id, 'delivery', {
+              onReceiptClick: (url) => {
+                  this.clearCart();
+                  this.showPricePreview = false;
+                  this.showDeliveryForm = false;
+                  window.location.href = url;
+              },
+          });
+
       } catch (error) {
           console.error('Delivery payment error:', error);
-          this.toast = {
-              visible: true,
-              message: this.getErrorMessage(error)
-          };
+          this.toast = { visible: true, message: this.getErrorMessage(error) };
           setTimeout(() => this.toast.visible = false, 5000);
+      } finally {
           this.isSubmittingDelivery = false;
       }
   },
-
 
   get hasOutOfStockItems() {
     return this.cart.some(item => !item.in_stock);
@@ -1955,7 +1877,7 @@
         // ── Network failure / all 5xx after retries ──
         if (!success || response.status >= 500) {
             console.error('Session check failed: network or server error');
-            return; // silent — non-critical check
+            return; 
         }
 
         // ── 404 → user not linked to restaurant ──
@@ -1973,6 +1895,34 @@
         // ── 2xx → check the flag ──
         if (response.data.has_active_payment) {
             this.paymentSessionActive = true;
+            
+            // 👇 THE SIMPLE FIX: Force close the OTP modal
+            this.showOtpModal = false; 
+
+            // 👇 HEAL THE FRONTEND STATE & LOCALSTORAGE
+            if (response.data.session_id) {
+
+                this.isVerified = true;
+                this.sessionId = response.data.session_id;
+                this.table_number = response.data.table_number;
+                
+                // Build user-specific localStorage keys
+                const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
+                const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
+                const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
+                const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
+                
+                // Re-save to localStorage
+                localStorage.setItem(verifiedKey, 'true');
+                localStorage.setItem(sessionIdKey, this.sessionId);
+                localStorage.setItem(tableKey, this.table_number);
+                
+                console.log('✅ Recovered lost session from backend:', this.sessionId);
+
+                // 👇 THE FIX: Load the menu now that we are verified!
+                this.loadCategories();
+                this.loadProducts('all');
+            }
 
             this.toast = {
                 visible: true,
@@ -1985,7 +1935,7 @@
     } catch (err) {
         console.error('Session check failed', err);
     }
-},
+}
 
 }"
 
@@ -2066,7 +2016,6 @@ x-init="
     loadProducts('all');
   }
   
-
   // ✅ Only check payment session for dine-in (delivery is pay-as-you-go)
   if (mode === 'dine_in') {
       checkPaymentSession();
@@ -2747,7 +2696,6 @@ class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
 </div>
 
 <!-- ===== PRICE PREVIEW MODAL (Shows VAT, Delivery Fee, Total) ===== -->
-<!-- ===== PRICE PREVIEW MODAL (Fully Responsive) ===== -->
 <div x-show="showPricePreview" class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4" @keydown.escape.window="showPricePreview = false">
   <div class="absolute inset-0 bg-black/30 backdrop-blur-sm" @click="showPricePreview = false"></div>
   <div class="relative bg-white w-full max-w-md rounded-3xl shadow-2xl border border-[#eef2f8] overflow-y-auto max-h-[95vh]"
@@ -2898,33 +2846,14 @@ class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
 
       <!-- Pay with Bank Transfer -->
       <button
-        @click="deliveryPayWithTransfer()"
+        @click="payDeliveryWithTransfer()"
         :disabled="isSubmittingDelivery"
         class="w-full bg-gradient-to-r from-emerald-500 to-green-600 text-white py-4 rounded-2xl font-semibold shadow-lg flex items-center justify-center gap-3 hover:shadow-xl transition-all hover:scale-[1.02] disabled:opacity-50 disabled:cursor-not-allowed"
       >
         <i class="fas fa-university text-lg"></i>
         <div class="text-left">
-          <p class="text-sm font-bold">Pay with Bank Transfer</p>
-          <p class="text-xs opacity-80">
-            ₦<span x-text="formatPrice(priceBreakdown.total + deliveryTransferFee)"></span> 
-            (incl. ₦<span x-text="formatPrice(deliveryTransferFee)"></span> fee)
-          </p>
-        </div>
-      </button>
-
-      <!-- Pay with Card -->
-      <button
-        @click="deliveryPayWithCard()"
-        :disabled="isSubmittingDelivery"
-        class="w-full bg-gradient-to-r from-indigo-500 to-purple-600 text-white py-4 rounded-2xl font-semibold shadow-lg flex items-center justify-center gap-3 hover:shadow-xl transition-all hover:scale-[1.02] disabled:opacity-50 disabled:cursor-not-allowed"
-      >
-        <i class="fas fa-credit-card text-lg"></i>
-        <div class="text-left">
-          <p class="text-sm font-bold">Pay with Card</p>
-          <p class="text-xs opacity-80">
-            ₦<span x-text="formatPrice(priceBreakdown.total + deliveryCardFee)"></span> 
-            (incl. ₦<span x-text="formatPrice(deliveryCardFee)"></span> fee)
-          </p>
+          <p class="text-sm font-bold">Pay with Transfer</p>
+          <p class="text-xs opacity-80">₦<span x-text="formatPrice(priceBreakdown.total)"></span></p>
         </div>
       </button>
 
@@ -3177,6 +3106,8 @@ class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
   </div>
 </div>
 
+{% include 'partials/squad_payment.html' %}
+
 <!-- tiny style for line clamp -->
 <style>
   .line-clamp-2 {
@@ -3189,6 +3120,7 @@ class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
 </style>
 
 </div>
+
 
 <!-- optional micro interaction (no gsap needed, but we keep pure css) -->
 </body>

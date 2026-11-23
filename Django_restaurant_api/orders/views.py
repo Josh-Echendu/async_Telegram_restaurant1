@@ -35,11 +35,10 @@ from django.db.models.functions import Coalesce
 from django.http import Http404
 from rest_framework import status
 from django.db import transaction, IntegrityError
-from .tasks import send_order_notifications, process_squad_webhook
+from .tasks import send_order_notifications
 from .throttles import TelegramWhatsappScopedThrottle  # import the custom throttle
 from .virtual_account import initiate_dynamic_virtual_account
 from dateutil import parser
-from .squad_signature_helper import verify_squad_signature
 from django.conf import settings
 from restaurants.models import DineInOTPSession
 import secrets
@@ -650,16 +649,12 @@ class OrderPreviewAPIView(APIView):
                         "success": False,
                         "message": f"Sorry, we only deliver within {restaurant.max_delivery_radius_km}km. Your location is {distance:.1f}km away."
                     }, status=status.HTTP_400_BAD_REQUEST)
+
             
-            # 7️⃣ Calculate VAT (7.5%) and round to 2 decimals
-            vat = total_price * Decimal('0.075')
-            vat_rounded = vat.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            amounts = calculate_payment_amounts(total_price, 'delivery', restaurant)
 
             # 8️⃣ Ensure delivery_fee is Decimal
             delivery_fee = Decimal(str(restaurant.delivery_fee)) if restaurant.delivery_fee else Decimal('0.00')
-
-            # 9️⃣ Calculate grand total (round UP to whole number)
-            grand_price = math.ceil(total_price + vat_rounded + delivery_fee)  # ✅ Returns int
 
             # 🔟 Calculate max prep time
             max_prep_time = max(prep_times) if prep_times else restaurant.average_preparation_time
@@ -680,8 +675,8 @@ class OrderPreviewAPIView(APIView):
                 "success": True,
                 "delivery_fee": delivery_fee,
                 "subtotal": total_price,
-                "vat": vat_rounded,
-                "total": grand_price,
+                "vat": amounts['vat'],
+                "total": amounts['grand_total'],
 
                 # Restaurant Fields
                 "prep_time_minutes": max_prep_time,
@@ -738,7 +733,7 @@ class OrderBatchListCreateAPIView(APIView):
             restaurant_id = self.kwargs.get("restaurant_id")
             cart_items = request.data.get('cart_items')
             idempotency_key = str(request.data.get('idempotency_key'))
-            service_mode = str(request.data.get("mode"))
+            service_mode = str(request.data.get("mode") or "").lower()
             table_number = str(request.data.get("table_number")) if service_mode == "dine_in" else None
             delivery_info = request.data.get("delivery_info")   # ← NEW for delivery            
             platform = (request.data.get('platform') or "").lower()
@@ -748,12 +743,8 @@ class OrderBatchListCreateAPIView(APIView):
         except (TypeError, ValueError) as e:
             return Response({"error": f"Invalid data: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
             
-        print("table_number_joshua: ", table_number)
         if not cart_items: return Response({"message": "Cart is empty"}, status=status.HTTP_400_BAD_REQUEST)
         if not idempotency_key: return Response({"error": "Missing idempotency key"}, status=status.HTTP_400_BAD_REQUEST)
-
-        if service_mode:
-            service_mode = service_mode.lower()
                     
         if service_mode == "delivery" and delivery_info is None: return Response({"message": "Missing Delivery information for a delivery order"})
 
@@ -770,13 +761,6 @@ class OrderBatchListCreateAPIView(APIView):
         if business_type == 'restaurant' and service_mode == 'dine_in':            
             if not table_number: return Response({"message": "Missing table number for dine-in order"}, status=status.HTTP_400_BAD_REQUEST)
             payment_method = None
-        
-        elif business_type == 'hotel':
-            if not room_number: return Response({"message": 'Invalid room number'}, status=status.HTTP_400_BAD_REQUEST)
-            
-            # Hotels: always prepay, service_mode forced to dine_in
-            if payment_method not in ['card', 'transfer']:
-                return Response({'success': False, 'message': 'Invalid payment method'}, status=400)
         else:
             if payment_method not in ['card', 'transfer']:
                 return Response({'success': False, 'message': 'Invalid parameters'}, status=400)
@@ -786,6 +770,7 @@ class OrderBatchListCreateAPIView(APIView):
             return Response({"message": "Restaurant is not accepting orders at the moment"}, status=status.HTTP_400_BAD_REQUEST)
 
         delivery_fee = None
+
         # 🔥 ADD THIS BLOCK 🔥 Check delivery hours (ONLY for delivery mode)
         if service_mode == 'delivery':
             delivery_fee = Decimal(str(restaurant.delivery_fee)) if restaurant.delivery_fee else Decimal('0.00')
@@ -802,11 +787,9 @@ class OrderBatchListCreateAPIView(APIView):
         # 2️⃣ Get telegram User
         if platform.lower() == 'telegram':
             user = get_object_or_404(TelegramUser, telegram_id=request.user) # request.user is set by TelegramAuthentication to be the telegram_id
-            print("telegram user: ", user)
 
         if platform.lower() == 'whatsapp':
             user = get_object_or_404(TelegramUser, whatsapp_id=request.user) # request.user is set by TelegramAuthentication to be the whatsapp_id
-            print("whatsapp user: ", user)
 
         membership_exists = RestaurantMembership.objects.filter(
             customer_user=user,
@@ -908,11 +891,12 @@ class OrderBatchListCreateAPIView(APIView):
             # ✅ FIX: Check error_message directly
             if error_message:
                 print("payment in process BRO")
-                return Response({
-                    "blocked": True,
-                    "error": error_message
-                }, status=200)
+                return Response({"blocked": True, "error": error_message}, status=200)
             
+            
+            # 👇 KEEP THIS: Delete the old batch so the sum is always accurate
+            if service_mode == 'delivery':
+                OrderBatch.objects.filter(checkout_session=session).delete()
 
             # CheckoutSession (ses8F21)
                 # ├── OrderBatch A91X2
@@ -983,9 +967,7 @@ class OrderBatchListCreateAPIView(APIView):
                 data = {
                     "success": True,
                     "message": "Order batch created successfully",
-                    "batch_id": order_batch.bid,
-                    "transactionref": session.transaction_reference,
-                    "public_key": get_vpay_public_key(),
+                    "session_id": session.session_id,
                     "removed_items": removed_items,
                     "final_amount": final_amount,
                 }
@@ -1034,108 +1016,75 @@ class OrderBatchListCreateAPIView(APIView):
         # 🔥 NEW: Handle sessions based on service_mode
         if service_mode == 'delivery':
 
-            # Close old unpaid delivery sessions
-            CheckoutSession.objects.filter(
+            # 1. Look for existing active delivery session
+            session = CheckoutSession.objects.filter(
                 restaurant=restaurant,
                 telegram_user=user,
                 service_mode='delivery',
                 is_active=True,
                 payment_status='unpaid', 
                 platform=platform,
-            ).update(is_active=False) # ← Close old one        
-            
+            ).order_by('-date_created').first()
+
             first_name = delivery_info.get('firstName', '')
             last_name = delivery_info.get('lastName', '')
             full_name = f"{first_name} {last_name}".strip()
 
-            # Create a fresh session for delivery
-            session = CheckoutSession.objects.create(
-                restaurant=restaurant,
-                telegram_user=user,
-                service_mode='delivery',
-                is_active=True,
-                payment_status='unpaid',
-                platform=platform,
-                transaction_type=payment_method,
-                
-                bank_fee=charges,
-                delivery_fee=delivery_fee,
-                vat_amount=amounts['vat'],
-                expected_amount=final_amount,
-                bank_choice='vpay',
+            if not session:
+                # 2. Create a fresh session if none exists
+                session = CheckoutSession.objects.create(
+                    restaurant=restaurant,
+                    telegram_user=user,
+                    service_mode='delivery',
+                    is_active=True,
+                    payment_status='unpaid',
+                    platform=platform,
+                    delivery_fee=delivery_fee,
+                    delivery_full_name=full_name,
+                    delivery_phone=delivery_info.get('phone'),
+                    delivery_address=delivery_info.get('address'),
+                    delivery_landmark=delivery_info.get('landmark', ''),
+                    delivery_instructions=delivery_info.get('specialInstructions', '')
+                )
+            else:
+                # 3. Update the existing session with new delivery info and totals
+                session.delivery_fee = delivery_fee
+                session.delivery_full_name = full_name
+                session.delivery_phone = delivery_info.get('phone')
+                session.delivery_address = delivery_info.get('address')
+                session.delivery_landmark = delivery_info.get('landmark', '')
+                session.delivery_instructions = delivery_info.get('specialInstructions', '')
+                session.save()
 
-                # delivery Info
-                delivery_full_name=full_name,
-                delivery_phone=delivery_info.get('phone'),
-                delivery_address=delivery_info.get('address'),
-                delivery_landmark=delivery_info.get('landmark', ''),
-                delivery_instructions=delivery_info.get('specialInstructions', '')
-            )
-            save_session_with_unique_reference(session)
+
+
+
 
         else:  # DINE_IN MODE (Restaurant or Hotel)
-               
-            if business_type == 'hotel':
-                # Hotels: Close any old active dine-in session, create fresh one (prepay per order)
-                session, created = CheckoutSession.objects.update_or_create(
+                
+            # Restaurant dine-in: Reuse active session (postpay, multiple orders)
+            session = CheckoutSession.objects.filter(
+                restaurant=restaurant,
+                dine_session=dine_session,              # ✅ CHANGE: Use table session
+                service_mode='dine_in',
+                is_active=True,
+                payment_status='unpaid',
+            ).order_by('-date_created').first()
 
-                    # LOOKUP: Find a record matching these fields
+            if session and session.payment_in_progress:
+                return session, final_amount, "Payment in progress. Complete payment first."
+
+            if not session:
+                session = CheckoutSession.objects.create(
                     restaurant=restaurant,
                     telegram_user=user,
                     service_mode='dine_in',
                     is_active=True,
                     payment_status='unpaid',
-                    
-                    # DEFAULTS: If found → update with these. If not found → create with these + lookup fields.
-                    defaults={
-                        'platform': platform,
-                        'transaction_type': payment_method,
-                        'room_number': room_number,
-                        "vat_amount":amounts['vat'],
-                        "bank_fee": charges,
-                        'expected_amount': final_amount,
-                        'bank_choice': 'vpay',
-                    }
+                    platform=platform,
+                    transaction_type=payment_method,
+                    dine_session=dine_session
                 )
-
-                if created:
-                    session.transaction_reference = generate_transaction_reference(session.session_id)
-                    session.save(update_fields=['transaction_reference'])
-                
-                # Update existing session
-                else:
-                    # Delete old batches — customer is re-ordering
-                    session.session_batches.all().delete()
-
-                    session.transaction_reference = generate_transaction_reference(session.session_id)
-                    session.save(update_fields=['expected_amount', 'transaction_reference'])
-
-            else:
-                
-                # Restaurant dine-in: Reuse active session (postpay, multiple orders)
-                session = CheckoutSession.objects.filter(
-                    restaurant=restaurant,
-                    dine_session=dine_session,              # ✅ CHANGE: Use table session
-                    service_mode='dine_in',
-                    is_active=True,
-                    payment_status='unpaid',
-                ).order_by('-date_created').first()
- 
-                if session and session.payment_in_progress:
-                    return session, final_amount, "Payment in progress. Complete payment first."
-
-                if not session:
-                    session = CheckoutSession.objects.create(
-                        restaurant=restaurant,
-                        telegram_user=user,
-                        service_mode='dine_in',
-                        is_active=True,
-                        payment_status='unpaid',
-                        platform=platform,
-                        transaction_type=payment_method,
-                        dine_session=dine_session
-                    )
-                    # save_session_with_unique_reference(session)
 
         return session, final_amount, None
     
@@ -1159,14 +1108,21 @@ orderbatch_list_create_view =  OrderBatchListCreateAPIView.as_view()
 
 
 
-class CheckSessionAPIView(APIView):
+
+
+
+from django.db.models import Q
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from django.shortcuts import get_object_or_404
+
+class CheckPaymentSessionAPIView(APIView):
 
     def post(self, request):
         user_id = request.data.get("user_id")
-        session_id = request.data.get("session_id")
         restaurant_id = request.data.get("restaurant_id")
         platform = (request.data.get("platform") or "").lower()
-        print("request data checksession: ", request.data)
+        print("request data checkpayment: ", request.data)
 
         restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
 
@@ -1182,420 +1138,34 @@ class CheckSessionAPIView(APIView):
         ).exists()
         
         if not membership_exists:
-            return Response(
-                {"error": "User not linked to this restaurant"},
-                status=404
-            )
+            return Response({"error": "User not linked to this restaurant"}, status=404)
 
-        # “Find an active session where payment has started for this user and this restaurant”
-        session = CheckoutSession.objects.filter(
-            # telegram_user=user,
-            dine_session__session_id=session_id,
+        # Check if the user is the host OR an accepted participant
+        active_payment = CheckoutSession.objects.filter(
+            Q(dine_session__user=user) | 
+            Q(dine_session__participants__user=user, dine_session__participants__status='accepted'),
             restaurant=restaurant,
             is_active=True,
             service_mode='dine_in',
             payment_in_progress=True
-        ).exists()
-        print("check session: ", session)
+        ).select_related('dine_session').first()
+        print("active_payment: ", active_payment)
 
+        # 👇 SAFE RETURN: Check if active_payment exists before accessing fields
+        if active_payment:
+            return Response({
+                "has_active_payment": True,
+                "session_id": active_payment.dine_session.session_id,
+                "table_number": active_payment.dine_session.table_number # Get table number from the OTP session
+            })
+        
         return Response({
-            "has_active_payment": session
+            "has_active_payment": False,
+            "session_id": None,
+            "table_number": None
         })
 
-checkout_session_api_view = CheckSessionAPIView.as_view()
-
-class DynamicVirtualAccountAPIView(APIView):
-
-    """
-    Create a Dynamic Virtual Account for a user checkout session
-    """
-    # throttle_scope = "squad_dva"
-
-    def post(self, request, *args, **kwargs):
-        print("kwargs: ", kwargs)
-        print("request.data: ", request.data)
-
-        try:
-            telegram_id = int(request.data.get("user_id"))
-            restaurant_id = str(request.data.get("restaurant_id"))
-        except (TypeError, ValueError):
-            return Response({"error": "telegram_id or idempotency_key"}, status=status.HTTP_400_BAD_REQUEST)
-        
-        if not telegram_id and not restaurant_id:
-            return Response({"message": "telegram_id or restuarant_id is missing......"}, status=status.HTTP_400_BAD_REQUEST)
-        
-        restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
-        print("resturant....: ", restaurant)
-
-        try: telegram_user = TelegramUser.objects.get(telegram_id=telegram_id)
-        except TelegramUser.DoesNotExist: return Response({"error": "User not found"}, status=status.HTTP_400_BAD_REQUEST)
-
-        membership_exists = RestaurantMembership.objects.filter(
-            user=telegram_user,
-            restaurant=restaurant
-        ).exists()
-        
-        if not membership_exists:
-            return Response(
-                {"error": "User not linked to this restaurant"},
-                status=404
-            )
-
-        key = f"{uuid.uuid4().hex}"
-
-        session = (
-            CheckoutSession.objects
-            .filter(
-                restaurant=restaurant,
-                telegram_user=telegram_user,
-                is_active=True
-            )
-            .order_by('-date_created')  # <--- Added .order_by here
-            .first()
-        )
-
-        if not session:
-            return Response({
-                "success": False,
-                "error": "Session not found",
-                "message": "You havent ordered an item, order some items",
-            }, status=status.HTTP_400_BAD_REQUEST)
-        
-        # Check if the VA is still valid (not expired)
-        if session.va_expiry and session.va_expiry > timezone.now():
-            print("time...zone")
-            # VA is still valid → reuse it
-            return Response({
-                "success": True,
-                "data": {
-                    "account_number": session.va_acct_number,
-                    "bank": session.va_bank,
-                    "merchant_reference": session.merchant_reference,
-                },
-                "message": "You already have a valid VA assigned for this session."
-            })
-
-        orders = OrderBatch.objects.filter(
-            telegram_user=telegram_user,
-            restaurant=restaurant,
-            checkout_session=session
-        )
-
-        vat = int(100)
-        price_data = int(orders.aggregate(total_price=Sum('total_price'))['total_price'] or 0) + vat
-        total_price = int(price_data * 100)        
-        print("total_price: ", total_price)
-
-        merchant_reference = f"REF-{key}-{telegram_id}"
-
-        result = initiate_dynamic_virtual_account(amount=total_price, merchant_reference=merchant_reference, duration=60, email='echendujosh@gmail.com')
-        print("result....: ", result)
-
-        if result['success']:
-            result = result.get('data')
-            
-            # parse Squad's expires_at string into datetime
-            expires_at = parser.isoparse(result['expires_at'])  # parser.isoparse(result['expires_at']) converts that string into a Python datetime object.
-
-            expected_amount = int(Decimal(result['expected_amount']))
-            session.expected_amount = expected_amount
-            session.merchant_reference = result['transaction_reference']
-            session.va_acct_number = result['account_number']
-            session.va_bank = result['bank']
-            session.va_expiry = expires_at
-            session.payment_in_progress = True
-            session.save() 
-
-            # requery_transaction.apply_async(countdown=1)
-            # requery_transaction.apply_async(countdown=60)
-            # requery_transaction.apply_async(countdown=120)
-            # requery_transaction.apply_async(countdown=240)
-            # requery_transaction.apply_async(countdown=300)
-        
-            return Response(
-                {
-                    "success": True,
-                    "data": result,
-                    "messages": "successfully created a VA number"
-                }
-            )
-        return Response(
-            {
-                "success": False,
-                "data": result,
-                "messages": "Failed to create a VA number"
-            },
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
-dynamic_virtual_account_view = DynamicVirtualAccountAPIView.as_view()   
-
-
-# Handle each case
-
-# SUCCESS → The payment was successful.
-
-# Mark the order as paid in your DB.
-
-# Generate a receipt automatically and send it to the user. ✅
-
-# MISMATCH → User sent the wrong amount.
-
-# Notify the user: funds are being reversed.
-
-# Optionally, generate a new VA for them to retry payment. ⚠️
-
-# EXPIRED → User didn’t pay in time.
-
-# Notify the user: VA expired and funds (if any) are refunded.
-
-# Optionally, create a new VA so they can retry. ⏰
-
-
-class SimulatepaymentAPIView(APIView):
-
-    pagination_class = None
-
-    def post(self, request, *args, **kwargs):
-        print("DEBUG Response:", Response)
-
-        va_acct_number = str(request.data.get('account_number'))
-        amount = str(request.data.get("amount"))
-
-        PAYMENT_ENDPOINT = "https://sandbox-api-d.squadco.com/virtual-account/simulate/payment"
-        API_SECRET_KEY = "sandbox_sk_1446c0d02f3e20570f47a6c9297a3c149fc635c5946a"
-
-        payload = {
-            "virtual_account_number": va_acct_number,
-            "amount": amount,
-            "dva": True
-        }
-        print("payload: ", payload)
-
-        headers = {
-            "Authorization": f"Bearer {API_SECRET_KEY}",
-            "Content-Type": "application/json"
-        }
-
-        max_retries = 3
-
-        for attempt in range(max_retries):
-            try:
-                response = requests.post(
-                    PAYMENT_ENDPOINT,
-                    headers=headers,
-                    json=payload,
-                    timeout=10
-                )
-                
-                response.raise_for_status()
-
-                data = response.json()
-                print("data...: ", data)
-
-                if data.get("success"):
-                    return Response({
-                        "success": True,
-                        "data": data["data"]
-                    },
-                    status=status.HTTP_200_OK
-                    )
-                else:
-                    return Response({
-                        "success": False,
-                        "error": data.get("message", "Unknown error")
-                    },
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-            except requests.exceptions.HTTPError as http_err:
-
-                # retry only on server errors
-                if attempt < max_retries - 1:
-                    wait = 2 ** attempt
-                    print(f"Server error, retrying in {wait}s...")
-                    time.sleep(wait)
-                    continue
-
-                return Response({
-                    "success": False,
-                    "error": f"HTTP error: {http_err}",
-                    "response": response.text
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-            except requests.exceptions.RequestException as req_err:
-
-                if attempt < max_retries - 1:
-                    wait = 2 ** attempt
-                    print(f"Request failed, retrying in {wait}s...")
-                    time.sleep(wait)
-                    continue
-
-                return Response({
-                    "success": False,
-                    "error": f"Request error after retries: {req_err}"
-                }, 
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-            except Exception as e:
-
-                return Response({
-                    "success": False,
-                    "error": str(e)
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        return Response({
-            "success": False,
-            "error": "Max retries exceeded"
-        }, 
-        status=status.HTTP_400_BAD_REQUEST
-        )
-
-simulate_payment_api_view = SimulatepaymentAPIView.as_view()
-
-
-# ip = request.META.get("REMOTE_ADDR")
-# print("WEBHOOK RECEIVED IP:", ip)
-
-# class SquadWebhookAPIView(APIView):
-
-#     authentication_classes = []
-#     permission_classes = []
-
-#     @transaction.atomic
-#     def post(self, request):
-
-#         payload = request.data
-#         logger.info("Squad webhook received %s", payload)
-        
-#         # Extract the encrypted body
-#         signature = request.headers.get("x-squad-encrypted-body")
-
-#         # if no signature return
-#         if not signature:
-#             return Response({"error": "Missing signature"}, status=400)
-
-#         # verify/validate squad signature
-#         is_valid = verify_squad_signature(payload, signature)
-
-#         # if signature is not valid
-#         if not is_valid:
-#             logger.warning("Invalid webhook signature: %s", payload)
-#             return Response({"error": "Invalid signature"}, status=403)
-        
-#         required_fields = [
-#             "merchant_reference",
-#             "amount_received",
-#             "transaction_status",
-#             "date",
-#         ]
-
-#         for field in required_fields:
-#             if field not in payload:
-#                 logger.warning("Missing field %s in webhook", field)
-#                 return Response({"error": f"Missing {field}"}, status=400)
-        
-#         # convert transaction status to lowercase
-#         status = payload.get("transaction_status", "").lower()
-
-#         # if status is mismatch
-#         if status == "mismatch":
-#             logger.info("Payment mismatch for %s", payload.get("merchant_reference"))
-#             return Response({"message": "mismatch"}, status=200)
-        
-#         # if status is expired
-#         if status == "expired":
-#             logger.info("Payment exipred for %s", payload.get("merchant_reference"))
-#             return Response({"message": "expired"}, status=200)
-
-#         merchant_ref = payload.get("merchant_reference")
-
-#         try:
-#             session = CheckoutSession.objects.select_for_update().get(
-#                 merchant_reference=merchant_ref,
-#             )
-#         except CheckoutSession.DoesNotExist:
-#             return Response({"message": "session not found"}, status=200)
-
-#         amount_received = int(Decimal(payload.get("amount_received")))
-
-#         if amount_received != session.expected_amount:
-#             print("amount_received: ", amount_received)
-#             print("expected_amount: ", session.expected_amount)
-#             logger.warning("Amount mismatch: %s vs %s", amount_received, session.expected_amount)
-
-#             return Response({"message": "amount mismatch"}, status=200)
-
-#         # prevent duplicate processing
-#         if session.payment_status == "paid":
-#             print("already paid")
-#             logger.info("Amount already processed %s and %s ", session.payment_status, session.amount_received)
-#             return Response({"message": "already processed"}, status=200)
-
-#         paid_date = parser.isoparse(payload.get("date"))
-
-#         session.payment_status = "paid"
-#         session.amount_received = amount_received
-#         session.paid_at = paid_date
-#         session.is_active = False
-#         session.webhook_payload = payload
-#         session.save()
-        
-#         return Response({"message": "payment recorded"}, status=200)
-
-# squad_webhook_api_view = SquadWebhookAPIView.as_view()
-
-
-class SquadWebhookAPIView(APIView):
-
-    authentication_classes = []
-    permission_classes = []
-
-    @transaction.atomic
-    def post(self, request):
-
-        payload = request.data
-        logger.info("Squad webhook received %s", payload)
-        
-        # Extract the encrypted body
-        signature = request.headers.get("x-squad-encrypted-body")
-
-        # if no signature return
-        if not signature:
-            return Response({"error": "Missing signature"}, status=400)
-
-        # verify/validate squad signature
-        is_valid = verify_squad_signature(payload, signature)
-
-        # if signature is not valid
-        if not is_valid:
-            logger.warning("Invalid webhook signature: %s", payload)
-            return Response({"error": "Invalid signature"}, status=403)
-        
-        logger.info("signature verification is valid......")
-        required_fields = [
-            "merchant_reference",
-            "amount_received",
-            "transaction_status",
-            "date",
-        ]
-
-        for field in required_fields:
-            if field not in payload:
-                logger.warning("Missing field %s in webhook", field)
-                return Response({"error": f"Missing {field}"}, status=400)
-        
-        # send to celery
-        process_squad_webhook.delay(payload)
-        return Response({"message": "Webhook received"}, status=status.HTTP_200_OK)
-
-squad_webhook_api_view = SquadWebhookAPIView.as_view()
-
+check_payment_session_api_view = CheckPaymentSessionAPIView.as_view()
 
 
 class UpdateBatchStatusAPIView(APIView):

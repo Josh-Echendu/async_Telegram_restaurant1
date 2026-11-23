@@ -31,45 +31,6 @@ def product_image_path(instance, filename):
     return f'{resturant_name}/products/{category_title}/{filename}'
 
 
-# <div x-data="{ businessType: null }" x-init="
-#     fetch('/api/user/business-type/')
-#         .then(res => res.json())
-#         .then(data => businessType = data.business_type)
-# ">
-#     <!-- Restaurant Form -->
-#     <form x-show="businessType === 'restaurant'" method="POST" action="/categories/create/">
-#         {% csrf_token %}
-#         <input type="text" name="title" placeholder="Category name">
-#         <input type="number" name="prep_time_minutes" placeholder="Prep time (minutes)">
-#         <button type="submit">Create Category</button>
-#     </form>
-    
-#     <!-- Vendor Form -->
-#     <form x-show="businessType === 'vendor'" method="POST" action="/categories/create/">
-#         {% csrf_token %}
-#         <input type="text" name="title" placeholder="Category name">
-#         <select name="prep_days">
-#             <option value="0">Same day</option>
-#             <option value="2">2-3 days</option>
-#             <option value="5">5-7 days</option>
-#         </select>
-#         <button type="submit">Create Category</button>
-#     </form>
-# </div>
-
-
-# <select name="prep_days">
-#     <option value="0">Same day</option>
-#     <option value="1">1 day</option>
-#     <option value="2">2 days</option>
-#     <option value="3">3 days</option>
-#     <option value="4">4 days</option>
-#     <option value="5">5 days</option>
-#     <option value="6">6 days</option>
-#     <option value="7">7 days</option>
-# </select>
-
-
 class Category(models.Model):
     restaurant = models.ForeignKey(Restaurant, on_delete=models.CASCADE, db_index=True, null=True)
     cid = ShortUUIDField(unique=True, length=10, max_length=20, alphabet=ALPHABET)
@@ -213,7 +174,7 @@ PLATFORM_CHOICES = (
 
 BANK_CHOICES = (
     ('vpay', 'Vpay'),
-    ('gtb', 'GTB'),
+    ('squad', 'Squad'),
 )
 
 TRANSACTION_TYPE = (
@@ -280,7 +241,8 @@ class CheckoutSession(models.Model):
 
     class Meta: # In Django models, Meta is a special inner class used to define extra rules or settings for the model.
         indexes = [
-            models.Index(fields=["telegram_user", "restaurant", "is_active" ])
+            models.Index(fields=["dine_session", "restaurant", "is_active" ]),
+            models.Index(fields=["transaction_reference", "payment_status", "session_id" ])
         ]
 
         # This line starts a list of database constraints.
@@ -355,9 +317,9 @@ class OrderBatch(models.Model):
 
     class Meta:
         indexes = [
-            models.Index(fields=["telegram_user", "restaurant", "checkout_session"]),
-        ]    
-
+            models.Index(fields=['telegram_user', 'idempotency_key', 'restaurant']),
+            models.Index(fields=['checkout_session']), # For deleting/aggregating batches
+        ]
     def __str__(self):
         return f'{self.bid} - {self.telegram_user}'
 

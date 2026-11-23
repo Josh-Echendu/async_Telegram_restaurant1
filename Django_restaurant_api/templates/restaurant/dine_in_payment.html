@@ -10,6 +10,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <script defer src="{% static 'js/squad-payment.js' %}"></script>
     <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
 
     <style>
@@ -39,215 +40,23 @@
 <body class="bg-gray-50 antialiased min-h-screen flex items-center justify-center p-4">
 
 <div class="w-full max-w-2xl" x-data="{
-    isProcessing: false,
-    showVirtualAccount: false,
-
     sessionId: '{{ session.session_id }}',
-    copiedAccount: false,
-    copiedAmount: false,
-    
-    timerSeconds: 0,       // will hold remaining seconds
-    timerInterval: null,   // will hold the setInterval ID
-    formattedTimer: '',    // display string like '14:59'
-    
-    paymentEventSource: null,
-    showPaymentError: false,
-    paymentStatusMessage: '',
 
-    verifyingPayment: false,      // Shows the 'waiting for payment' screen
-    paymentConfirmed: false,      // Shows the success modal
-    paymentStatus: '',            // 'pending', 'success', 'mismatch', 'expired'
-    showSuccessModal: false,      // Toggles the final success screen
-
-    showExpiredModal: false,
-    virtualAccountData: { 
-        account_number: '', 
-        account_name: '',
-        bank_name: '', 
-        amount: 0,
-        expires_at: '',
-    },
-
-    updateTimerDisplay() {
-        const mins = Math.floor(this.timerSeconds / 60);
-        const secs = this.timerSeconds % 60;
-        this.formattedTimer = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-    },
-    
-    async payWithTransfer() {
-
-        this.isProcessing = true;
-        this.showPaymentError = false;
-        this.paymentStatusMessage = '';
-
+    async payWithTransfer(service_mode) {
         try {
-            const response = await axios.post('/payments/api/create-payment-session/', {
-                session_id: this.sessionId,
-                payment_method: 'transfer',
-            });
-            
-            const data = response.data;
-            
-            if (!data.success) {
-                throw new Error(data.error || 'Failed to generate account');
-            }
-            
-            this.virtualAccountData = {
-                account_number: data.account_number,
-                account_name: data.account_name || 'FORK & CO.',
-                bank_name: data.bank_name || 'GTBank',
-                amount: data.final_amount,
-                expires_at: data.expires_at || '1800',
-            };
-            
-            console.log('Virtual Account Data:', this.virtualAccountData);
-
-            this.timerSeconds = data.expires_in_seconds || 1800;
-            this.updateTimerDisplay();
-            this.showVirtualAccount = true;
-
-            // Clear any existing interval before starting a new one
-            if (this.timerInterval) {
-                clearInterval(this.timerInterval);
-            }
-
-            // Tick every second
-            this.timerInterval = setInterval(() => {
-                if (this.timerSeconds > 0) {
-                    this.timerSeconds--;
-                    this.updateTimerDisplay();
-                } else {
-                    // 🛑 TIMER REACHED ZERO
-                    clearInterval(this.timerInterval);
-                    this.timerInterval = null;
-                    this.formattedTimer = 'EXPIRED';
-
-                    // Close the modal immediately
-                    this.showVirtualAccount = false;
-                    this.verifyingPayment = false;
-
-                    // Stop listening for webhooks (account is dead anyway)
-                    this.closePaymentSSE();
-
-                    // Show custom modal instead of alert
-                    this.showExpiredModal = true;
-                }
-            }, 1000);
-            
-            // Start listening for the Squad webhook via SSE
-            this.startPaymentSSE(this.sessionId);
-
-            
+            await this.$store.payment.start(this.sessionId, service_mode);
         } catch (error) {
             console.error('Payment error:', error);
             alert(error.response?.data?.error || 'Failed to generate virtual account. Please try again.');
-        } finally {
-            this.isProcessing = false;
         }
     },
-    
-    copyAccount() {
-        navigator.clipboard.writeText(this.virtualAccountData.account_number).then(() => {
-            this.copiedAccount = true;
-            setTimeout(() => this.copiedAccount = false, 2000);
-        });
-    },
-    
-    copyAmount() {
-        navigator.clipboard.writeText(String(this.virtualAccountData.amount)).then(() => {
-            this.copiedAmount = true;
-            setTimeout(() => this.copiedAmount = false, 2000);
-        });
-    },
-    
+
     close() { window.close(); },
-
-    verifyPayment() {
-        this.verifyingPayment = true;
-        if (!this.paymentEventSource) {
-            this.startPaymentSSE(this.sessionId);
-        }
-    },
-
-    startPaymentSSE(sessionId) {
-
-        // Close any existing connection first
-        if (this.paymentEventSource) {
-            this.paymentEventSource.close();
-            this.paymentEventSource = null;
-        }
-
-        // Reset error state each time we start fresh
-        this.showPaymentError = false;
-        this.paymentStatusMessage = '';
-
-        // Use the transaction ref that the page was rendered with
-        const url = `/payments/sse/status/${sessionId}/`;
-        console.log('🔌 Opening Payment SSE...', url);
-
-        this.paymentEventSource = new EventSource(url);
-
-        this.paymentEventSource.onmessage = (event) => {
-            try {
-                const data = JSON.parse(event.data);
-                console.log('📨 Payment SSE Event:', data);
-
-                // CASE 1: SUCCESS
-                if (data.status === 'success') {
-                    this.closePaymentSSE();
-                    if (this.timerInterval) { clearInterval(this.timerInterval); this.timerInterval = null; }
-
-                    this.paymentStatus = 'success';
-                    this.verifyingPayment = false;
-                    this.showVirtualAccount = false;
-                    this.showSuccessModal = true;
-
-                    return;
-                }
-
-                // CASE 2: MISMATCH
-                if (data.status === 'mismatch') {
-                    this.verifyingPayment = false;    // go back to the bank-details screen
-                    this.showPaymentError = true;
-                    this.paymentStatusMessage = data.message || 'We received the wrong amount. A refund has been processed. Please transfer the exact total.';
-                    return;
-                }
-
-                // CASE 3: EXPIRED
-                if (data.status === 'expired') {
-                    this.closePaymentSSE();
-                    this.verifyingPayment = false;
-                    this.showVirtualAccount = false;
-                    if (this.timerInterval) { clearInterval(this.timerInterval); this.timerInterval = null; }
-
-                    this.showExpiredModal = true;
-                    return;
-                }
-
-                // Any other event (shouldn't happen, but log it)
-                console.warn('Unhandled SSE event:', data);
-            } catch (e) {
-                console.error('SSE parse error:', e);
-            }
-        };
-
-        this.paymentEventSource.onerror = () => {
-            console.warn('⚠️ Payment SSE connection error.');
-            this.closePaymentSSE();
-        };
-    },
-
-    closePaymentSSE() {
-        if (this.paymentEventSource) {
-            this.paymentEventSource.close();
-            this.paymentEventSource = null;
-        }
-    },
 }">
-    
-    <!-- Main Card -->
+
+    <!-- Main Card (rendered by Django) -->
     <div class="bg-white rounded-3xl shadow-2xl overflow-hidden slide-up border border-gray-100">
-        
+
         <div class="bg-gradient-to-r from-[#1f2a3f] to-[#2b384f] px-6 pt-8 pb-6 text-center">
             <div class="flex items-center justify-center gap-2 mb-3">
                 <i class="fas fa-utensils text-white text-2xl"></i>
@@ -304,7 +113,6 @@
             {% endfor %}
         </div>
 
-        <!-- Price Breakdown (Main Card) -->
         <div class="bg-gray-50 px-6 py-4 border-y border-gray-100">
             <div class="flex justify-between text-sm py-1.5">
                 <span class="text-gray-600">Subtotal</span>
@@ -314,9 +122,7 @@
                 <span class="text-gray-600">
                     {% if transfer_total %}VAT (7.5%) + Fee{% else %}VAT (7.5%){% endif %}
                 </span>
-                <span class="font-medium text-amber-600">
-                    +₦{{  fee_total|default:0|intcomma }}
-                </span>
+                <span class="font-medium text-amber-600">+₦{{ fee_total|default:0|intcomma }}</span>
             </div>
             <div class="flex justify-between text-base font-bold pt-2 border-t border-gray-200 mt-1">
                 <span class="text-gray-900">Grand Total</span>
@@ -324,11 +130,10 @@
             </div>
         </div>
 
-        <!-- Payment Section -->
         <div class="px-6 py-5 space-y-3">
             <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider text-center">Choose Payment Method</p>
-            <button @click="payWithTransfer()" :disabled="isProcessing"
-                class="payment-btn w-full bg-white border-2 border-emerald-100 hover:border-emerald-400 rounded-2xl p-4 flex items-center justify-between disabled:opacity-50">
+            <button @click="payWithTransfer('dine_in')"
+                    class="payment-btn w-full bg-white border-2 border-emerald-100 hover:border-emerald-400 rounded-2xl p-4 flex items-center justify-between">
                 <div class="flex items-center gap-4">
                     <div class="w-12 h-12 rounded-xl bg-gradient-to-r from-emerald-500 to-green-600 flex items-center justify-center">
                         <i class="fas fa-university text-white text-xl"></i>
@@ -346,8 +151,8 @@
                     <p class="text-[10px] text-gray-400">total</p>
                 </div>
             </button>
-            <button @click="close()" :disabled="isProcessing"
-                class="w-full py-3.5 border-2 border-gray-200 rounded-2xl text-gray-500 font-medium hover:bg-gray-50 disabled:opacity-50">
+            <button @click="close()"
+                    class="w-full py-3.5 border-2 border-gray-200 rounded-2xl text-gray-500 font-medium hover:bg-gray-50">
                 Cancel
             </button>
         </div>
@@ -361,209 +166,7 @@
         </div>
     </div>
 
-    <!-- ===== VIRTUAL ACCOUNT MODAL ===== -->
-    <div x-show="showVirtualAccount" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-        <div class="relative bg-white w-full max-w-md rounded-3xl shadow-2xl p-6 text-center slide-up">
-            
-            <!-- Close Button -->
-            <button @click="showVirtualAccount = false; if(timerInterval) { clearInterval(timerInterval); timerInterval = null; } closePaymentSSE();" 
-                    class="absolute top-5 right-5 w-8 h-8 flex items-center justify-center text-gray-400 hover:text-gray-700 transition-colors z-20">
-                <i class="fas fa-times text-xl"></i>
-            </button>
-
-            <!-- ========== VIEW 1: BANK DETAILS (PAYSTACK STYLE) ========== -->
-            <div x-show="!verifyingPayment">
-                
-                <!-- Top Grey Header Bar -->
-                <div class="bg-gray-50 -mx-6 -mt-6 px-6 py-4 border-b border-gray-100 flex items-center gap-3 mb-6 rounded-t-3xl">
-                    <div class="w-8 h-8 rounded-full bg-emerald-100 flex items-center justify-center">
-                        <i class="fas fa-building-columns text-emerald-600 text-sm"></i>
-                    </div>
-                    <span class="text-sm font-bold text-gray-700">Pay with Transfer</span>
-                </div>
-
-                <!-- Main Instruction -->
-                <h3 class="text-xl font-bold text-gray-900 mb-6 leading-snug">
-                    Transfer ₦<span x-text="Number(virtualAccountData.amount).toLocaleString()"></span> to<br>
-                    <span class="uppercase" x-text="virtualAccountData.account_name"></span>
-                </h3>
-                
-                <!-- Bank Details Card -->
-                <div class="bg-gray-50 border border-gray-100 rounded-2xl p-4 mb-6">
-                    
-                    <!-- Bank Name -->
-                    <div class="flex items-center justify-between py-2 border-b border-gray-200/60">
-                        <div>
-                            <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Bank Name</p>
-                            <p class="text-sm font-bold text-gray-900" x-text="virtualAccountData.bank_name">GTBank</p>
-                        </div>
-                    </div>
-
-                    <!-- Account Name Row -->
-                    <div class="flex items-center justify-between py-2 border-b border-gray-200/60">
-                        <div>
-                            <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Account Name</p>
-                            <p class="text-sm font-bold text-gray-900 uppercase" x-text="virtualAccountData.account_name">FORK & CO.</p>
-                        </div>
-                    </div>
-
-                    <!-- Account Number -->
-                    <div class="flex items-center justify-between py-2 border-b border-gray-200/60">
-                        <div>
-                            <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Account Number</p>
-                            <p class="text-sm font-bold text-gray-900" x-text="virtualAccountData.account_number || '----------'">----------</p>
-                        </div>
-
-                        <button @click="copyAccount()" class="text-gray-400 hover:text-gray-700 p-2 min-w-[75px] flex justify-center transition-all duration-200">
-                            <template x-if="!copiedAccount">
-                                <i class="fas fa-copy text-sm"></i>
-                            </template>
-                            <template x-if="copiedAccount">
-                                <span class="text-[11px] font-bold text-emerald-600">Copied!</span>
-                            </template>
-                        </button>
-                    </div>
-
-                    <!-- Amount -->
-                    <div class="flex items-center justify-between py-2">
-                        <div>
-                            <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Amount</p>
-                            <p class="text-sm font-bold text-gray-900">NGN <span x-text="Number(virtualAccountData.amount).toLocaleString()"></span></p>
-                        </div>
-                        <button @click="copyAmount()" class="text-gray-400 hover:text-gray-700 p-2 min-w-[75px] flex justify-center transition-all duration-200">
-                            <template x-if="!copiedAmount">
-                                <i class="fas fa-copy text-sm"></i>
-                            </template>
-                            <template x-if="copiedAmount">
-                                <span class="text-[11px] font-bold text-emerald-600">Copied!</span>
-                            </template>
-                        </button>
-                    </div>
-                    
-                </div>
-
-                <!-- Error Message (If mismatch) -->
-                <div x-show="showPaymentError" x-cloak class="bg-red-50 border border-red-200 rounded-xl p-4 flex gap-3 items-start text-left mb-6">
-                    <i class="fas fa-exclamation-triangle text-red-500 text-lg mt-0.5"></i>
-                    <div>
-                        <p class="text-sm font-bold text-red-700">Payment Issue</p>
-                        <p class="text-xs text-red-600 mt-1" x-text="paymentStatusMessage"></p>
-                    </div>
-                </div>
-
-                <!-- Expiration Instruction -->
-                <p class="text-xs text-gray-500 mb-6 leading-relaxed">
-                    Search for <span class="font-semibold text-gray-800" x-text="virtualAccountData.bank_name"></span> in your bank app. This account is for this transaction only and expires in <span class="font-bold text-emerald-600" x-text="formattedTimer">--:--</span>
-                </p>
-                
-                <!-- Action Buttons -->
-                <div class="space-y-3">
-                    <button @click="verifyPayment()" class="w-full bg-white border border-gray-300 text-gray-700 py-3.5 rounded-xl font-semibold hover:bg-gray-50 transition-all">
-                        I've sent the money
-                    </button>
-                    <button @click="showVirtualAccount = false; if(timerInterval) { clearInterval(timerInterval); timerInterval = null; } closePaymentSSE();" class="w-full bg-gray-100 text-gray-500 py-3.5 rounded-xl font-semibold hover:bg-gray-200 transition-all">
-                        Cancel Payment
-                    </button>
-                </div>
-            </div>
-
-            <!-- ========== VIEW 2: VERIFYING / WAITING ========== -->
-            <div x-show="verifyingPayment" x-cloak>
-                <!-- Pulsing circle -->
-                <div class="w-20 h-20 bg-indigo-50 rounded-full flex items-center justify-center mx-auto mb-4 relative mt-4">
-                    <div class="absolute inset-0 rounded-full bg-indigo-100 animate-ping opacity-40"></div>
-                    <i class="fas fa-hourglass-half text-3xl text-indigo-600 animate-pulse relative z-10"></i>
-                </div>
-                
-                <h3 class="text-xl font-bold text-gray-900 mb-1">Verifying your payment</h3>
-                <p class="text-sm text-gray-500 mb-6">Your transfer is on the way. It can take up to a minute to confirm.</p>
-
-                <!-- Sent → Received progress bar -->
-                <div class="flex items-center justify-between mb-2 px-2">
-                    <div class="flex flex-col items-center gap-1">
-                        <div class="w-8 h-8 rounded-full bg-emerald-500 text-white flex items-center justify-center">
-                            <i class="fas fa-check text-xs"></i>
-                        </div>
-                        <span class="text-[10px] font-semibold text-emerald-600">Sent</span>
-                    </div>
-
-                    <div class="flex-1 mx-3 h-1 bg-gradient-to-r from-emerald-500 via-indigo-300 to-gray-200 rounded-full relative overflow-hidden">
-                        <div class="absolute inset-0 bg-gradient-to-r from-transparent via-white to-transparent animate-[shimmer_1.5s_infinite]"></div>
-                    </div>
-
-                    <div class="flex flex-col items-center gap-1">
-                        <div class="w-8 h-8 rounded-full bg-gray-200 text-gray-400 flex items-center justify-center">
-                            <i class="fas fa-hourglass-end text-xs"></i>
-                        </div>
-                        <span class="text-[10px] font-semibold text-gray-400">Received</span>
-                    </div>
-                </div>
-
-                <div class="bg-gray-50 rounded-xl p-3 mb-6 mt-4">
-                    <p class="text-sm text-gray-600 text-center">
-                        Please wait
-                        <span class="font-bold text-gray-900" x-text="formattedTimer">--:--</span>
-                        minutes
-                    </p>
-                </div>
-
-                <button @click="verifyingPayment = false;" class="text-sm text-gray-500 hover:text-gray-700 font-medium">
-                    <i class="fas fa-chevron-left mr-1"></i> Show account number
-                </button>
-            </div>
-
-        </div>
-    </div>
-
-    <!-- ===== SUCCESS MODAL ===== -->
-    <div x-show="showSuccessModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-        <div class="relative bg-white w-full max-w-md rounded-3xl shadow-2xl p-8 text-center slide-up">
-            <div class="w-20 h-20 bg-emerald-50 rounded-full flex items-center justify-center mx-auto mb-4">
-                <i class="fas fa-check-circle text-5xl text-emerald-500"></i>
-            </div>
-            <h3 class="text-2xl font-bold text-gray-900 mb-1">Payment Successful</h3>
-            <p class="text-sm text-gray-500 mb-6">
-                You paid ₦<span x-text="Number(virtualAccountData.amount).toLocaleString()"></span> to 
-                <span class="font-semibold text-gray-700" x-text="virtualAccountData.account_name"></span>
-            </p>
-            
-            <button @click="window.location.reload()" class="w-full bg-[#1f2a3f] text-white py-3.5 rounded-xl font-semibold hover:bg-[#2b384f] transition-all mb-3">
-                View Receipt
-            </button>
-            
-            <!-- <div class="text-xs text-gray-400">
-                Redirecting automatically...
-            </div> -->
-        </div>
-    </div>
-
-    <!-- ===== EXPIRED MODAL ===== -->
-    <div x-show="showExpiredModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-        <div class="relative bg-white w-full max-w-md rounded-3xl shadow-2xl p-8 text-center slide-up">
-            <div class="w-20 h-20 bg-amber-50 rounded-full flex items-center justify-center mx-auto mb-4">
-                <i class="fas fa-hourglass-end text-5xl text-amber-500"></i>
-            </div>
-            <h3 class="text-2xl font-bold text-gray-900 mb-2">Account Expired</h3>
-            <p class="text-sm text-gray-500 mb-6 leading-relaxed">
-                This virtual account has expired. Any funds sent will be automatically refunded. Please click <span class="font-bold text-gray-800">"Pay"</span> again to generate a new account.
-            </p>
-            
-            <button @click="showExpiredModal = false" class="w-full bg-[#1f2a3f] text-white py-3.5 rounded-xl font-semibold hover:bg-[#2b384f] transition-all">
-                Got it
-            </button>
-        </div>
-    </div>
-
-    <!-- Loading Overlay -->
-    <div x-show="isProcessing" x-cloak class="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center">
-        <div class="bg-white rounded-3xl p-8 text-center max-w-sm w-full mx-4 shadow-2xl">
-            <div class="w-16 h-16 rounded-full bg-indigo-50 flex items-center justify-center mx-auto mb-4">
-                <i class="fas fa-spinner fa-pulse text-3xl text-indigo-600"></i>
-            </div>
-            <h3 class="text-lg font-bold text-gray-900">Generating Account...</h3>
-            <p class="text-sm text-gray-500 mt-1">Please wait while we set up your virtual account</p>
-        </div>
-    </div>
+    {% include 'partials/squad_payment.html' %}
 
 </div>
 </body>

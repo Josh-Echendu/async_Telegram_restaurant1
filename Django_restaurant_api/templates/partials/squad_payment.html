@@ -1,0 +1,181 @@
+<!-- ===== VIRTUAL ACCOUNT MODAL ===== -->
+<div x-show="$store.payment.showVirtualAccount" x-cloak
+     class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+    <div class="relative bg-white w-full max-w-md rounded-3xl shadow-2xl p-6 text-center slide-up">
+
+        <!-- Close -->
+        <button @click="$store.payment.close()"
+                class="absolute top-5 right-5 w-8 h-8 flex items-center justify-center text-gray-400 hover:text-gray-700 transition-colors z-20">
+            <i class="fas fa-times text-xl"></i>
+        </button>
+
+        <!-- ========== VIEW 1: BANK DETAILS ========== -->
+        <div x-show="!$store.payment.verifyingPayment">
+
+            <div class="bg-gray-50 -mx-6 -mt-6 px-6 py-4 border-b border-gray-100 flex items-center gap-3 mb-6 rounded-t-3xl">
+                <div class="w-8 h-8 rounded-full bg-emerald-100 flex items-center justify-center">
+                    <i class="fas fa-building-columns text-emerald-600 text-sm"></i>
+                </div>
+                <span class="text-sm font-bold text-gray-700">Pay with Transfer</span>
+            </div>
+
+            <h3 class="text-xl font-bold text-gray-900 mb-6 leading-snug">
+                Transfer ₦<span x-text="Number($store.payment.virtualAccountData.amount).toLocaleString()"></span> to<br>
+                <span class="uppercase" x-text="$store.payment.virtualAccountData.account_name"></span>
+            </h3>
+
+            <div class="bg-gray-50 border border-gray-100 rounded-2xl p-4 mb-6">
+
+                <div class="flex items-center justify-between py-2 border-b border-gray-200/60">
+                    <div>
+                        <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Bank Name</p>
+                        <p class="text-sm font-bold text-gray-900" x-text="$store.payment.virtualAccountData.bank_name">GTBank</p>
+                    </div>
+                </div>
+
+                <div class="flex items-center justify-between py-2 border-b border-gray-200/60">
+                    <div>
+                        <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Account Name</p>
+                        <p class="text-sm font-bold text-gray-900 uppercase" x-text="$store.payment.virtualAccountData.account_name">FORK & CO.</p>
+                    </div>
+                </div>
+
+                <div class="flex items-center justify-between py-2 border-b border-gray-200/60">
+                    <div>
+                        <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Account Number</p>
+                        <p class="text-sm font-bold text-gray-900" x-text="$store.payment.virtualAccountData.account_number || '----------'">----------</p>
+                    </div>
+                    <button @click="$store.payment.copyAccount()" class="text-gray-400 hover:text-gray-700 p-2 min-w-[75px] flex justify-center transition-all duration-200">
+                        <template x-if="!$store.payment.copiedAccount"><i class="fas fa-copy text-sm"></i></template>
+                        <template x-if="$store.payment.copiedAccount"><span class="text-[11px] font-bold text-emerald-600">Copied!</span></template>
+                    </button>
+                </div>
+
+                <div class="flex items-center justify-between py-2">
+                    <div>
+                        <p class="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">Amount</p>
+                        <p class="text-sm font-bold text-gray-900">NGN <span x-text="Number($store.payment.virtualAccountData.amount).toLocaleString()"></span></p>
+                    </div>
+                    <button @click="$store.payment.copyAmount()" class="text-gray-400 hover:text-gray-700 p-2 min-w-[75px] flex justify-center transition-all duration-200">
+                        <template x-if="!$store.payment.copiedAmount"><i class="fas fa-copy text-sm"></i></template>
+                        <template x-if="$store.payment.copiedAmount"><span class="text-[11px] font-bold text-emerald-600">Copied!</span></template>
+                    </button>
+                </div>
+
+            </div>
+
+            <!-- Mismatch error box -->
+            <div x-show="$store.payment.showPaymentError" x-cloak class="bg-red-50 border border-red-200 rounded-xl p-4 flex gap-3 items-start text-left mb-6">
+                <i class="fas fa-exclamation-triangle text-red-500 text-lg mt-0.5"></i>
+                <div>
+                    <p class="text-sm font-bold text-red-700">Payment Issue</p>
+                    <p class="text-xs text-red-600 mt-1" x-text="$store.payment.paymentStatusMessage"></p>
+                </div>
+            </div>
+
+            <p class="text-xs text-gray-500 mb-6 leading-relaxed">
+                Search for <span class="font-semibold text-gray-800" x-text="$store.payment.virtualAccountData.bank_name"></span>
+                in your bank app. This account is for this transaction only and expires in
+                <span class="font-bold text-emerald-600" x-text="$store.payment.formattedTimer">--:--</span>
+            </p>
+
+            <button @click="$store.payment.verifyPayment()"
+                    class="w-full bg-[#1f2a3f] text-white py-3.5 rounded-xl font-semibold hover:bg-[#2b384f] transition-all flex justify-center items-center gap-2">
+                <i class="fas fa-spinner fa-pulse" x-show="$store.payment.verifyingPayment"></i>
+                <span>I've sent the money</span>
+            </button>
+        </div>
+
+        <!-- ========== VIEW 2: VERIFYING ========== -->
+        <div x-show="$store.payment.verifyingPayment" x-cloak>
+            <div class="w-20 h-20 bg-indigo-50 rounded-full flex items-center justify-center mx-auto mb-4 relative mt-4">
+                <div class="absolute inset-0 rounded-full bg-indigo-100 animate-ping opacity-40"></div>
+                <i class="fas fa-hourglass-half text-3xl text-indigo-600 animate-pulse relative z-10"></i>
+            </div>
+
+            <h3 class="text-xl font-bold text-gray-900 mb-1">Verifying your payment</h3>
+            <p class="text-sm text-gray-500 mb-6">Your transfer is on the way. It can take up to a minute to confirm.</p>
+
+            <div class="flex items-center justify-between mb-2 px-2">
+                <div class="flex flex-col items-center gap-1">
+                    <div class="w-8 h-8 rounded-full bg-emerald-500 text-white flex items-center justify-center">
+                        <i class="fas fa-check text-xs"></i>
+                    </div>
+                    <span class="text-[10px] font-semibold text-emerald-600">Sent</span>
+                </div>
+                <div class="flex-1 mx-3 h-1 bg-gradient-to-r from-emerald-500 via-indigo-300 to-gray-200 rounded-full relative overflow-hidden">
+                    <div class="absolute inset-0 bg-gradient-to-r from-transparent via-white to-transparent animate-[shimmer_1.5s_infinite]"></div>
+                </div>
+                <div class="flex flex-col items-center gap-1">
+                    <div class="w-8 h-8 rounded-full bg-gray-200 text-gray-400 flex items-center justify-center">
+                        <i class="fas fa-hourglass-end text-xs"></i>
+                    </div>
+                    <span class="text-[10px] font-semibold text-gray-400">Received</span>
+                </div>
+            </div>
+
+            <div class="bg-gray-50 rounded-xl p-3 mb-6 mt-4">
+                <p class="text-sm text-gray-600 text-center">
+                    Please wait <span class="font-bold text-gray-900" x-text="$store.payment.formattedTimer">--:--</span> minutes
+                </p>
+            </div>
+
+            <button @click="$store.payment.verifyingPayment = false;"
+                    class="text-sm text-gray-500 hover:text-gray-700 font-medium">
+                <i class="fas fa-chevron-left mr-1"></i> Show account number
+            </button>
+        </div>
+
+    </div>
+</div>
+
+<!-- ===== SUCCESS MODAL ===== -->
+<div x-show="$store.payment.showSuccessModal" x-cloak
+     class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+    <div class="relative bg-white w-full max-w-md rounded-3xl shadow-2xl p-8 text-center slide-up">
+        <div class="w-20 h-20 bg-emerald-50 rounded-full flex items-center justify-center mx-auto mb-4">
+            <i class="fas fa-check-circle text-5xl text-emerald-500"></i>
+        </div>
+        <h3 class="text-2xl font-bold text-gray-900 mb-1">Payment Successful</h3>
+        <p class="text-sm text-gray-500 mb-6">
+            You paid ₦<span x-text="Number($store.payment.virtualAccountData.amount).toLocaleString()"></span>
+            to <span class="font-semibold text-gray-700" x-text="$store.payment.virtualAccountData.account_name"></span>
+        </p>
+
+        <button @click="$store.payment.goToReceipt()"
+                class="w-full bg-[#1f2a3f] text-white py-3.5 rounded-xl font-semibold hover:bg-[#2b384f] transition-all mb-3">
+            View Receipt
+        </button>
+    </div>
+</div>
+
+<!-- ===== EXPIRED MODAL ===== -->
+<div x-show="$store.payment.showExpiredModal" x-cloak
+     class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+    <div class="relative bg-white w-full max-w-md rounded-3xl shadow-2xl p-8 text-center slide-up">
+        <div class="w-20 h-20 bg-amber-50 rounded-full flex items-center justify-center mx-auto mb-4">
+            <i class="fas fa-hourglass-end text-5xl text-amber-500"></i>
+        </div>
+        <h3 class="text-2xl font-bold text-gray-900 mb-2">Account Expired</h3>
+        <p class="text-sm text-gray-500 mb-6 leading-relaxed">
+            This virtual account has expired. Any funds sent will be automatically refunded.
+            Please click <span class="font-bold text-gray-800">"Pay"</span> again to generate a new account.
+        </p>
+        <button @click="$store.payment.showExpiredModal = false"
+                class="w-full bg-[#1f2a3f] text-white py-3.5 rounded-xl font-semibold hover:bg-[#2b384f] transition-all">
+            Got it
+        </button>
+    </div>
+</div>
+
+<!-- ===== LOADING OVERLAY ===== -->
+<div x-show="$store.payment.isProcessing" x-cloak
+     class="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center">
+    <div class="bg-white rounded-3xl p-8 text-center max-w-sm w-full mx-4 shadow-2xl">
+        <div class="w-16 h-16 rounded-full bg-indigo-50 flex items-center justify-center mx-auto mb-4">
+            <i class="fas fa-spinner fa-pulse text-3xl text-indigo-600"></i>
+        </div>
+        <h3 class="text-lg font-bold text-gray-900">Generating Account...</h3>
+        <p class="text-sm text-gray-500 mt-1">Please wait while we set up your virtual account</p>
+    </div>
+</div>
