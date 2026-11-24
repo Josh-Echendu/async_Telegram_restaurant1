@@ -30,7 +30,7 @@ import requests
 from .services.moniepoint import moniepoint_push_payment
 from .services.opay import opay_push_and_wait      # When ready
 from .services.palmpay import palmpay_push_and_wait    # When ready
-from .utils import check_squad_transaction_status, process_squad_payment_status
+from .utils import check_squad_transaction_status, create_ledger_entry, process_squad_payment_status
 
 
 logger = logging.getLogger(__name__)
@@ -779,6 +779,11 @@ class SavePosCashAPIView(APIView):
             if session.dine_session:
                 session.dine_session.status = 'expired'
                 session.dine_session.save(update_fields=['status'])
+
+            payment_method = session.transaction_type
+
+            # Call the ledger!
+            create_ledger_entry(session, payment_method)
 
             data = {
                 "payment_status": 'paid',

@@ -512,3 +512,137 @@ httpx.ConnectError: All connection attempts failed
 2026-11-21 15:39:33,016 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '17:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
 2026-11-21 15:39:49,278 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-21 15:39:49.278749
 2026-11-21 15:39:49,665 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '17:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-24 09:52:33,899 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-24 09:52:33.888280
+2026-11-24 09:52:35,728 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 1/4): All connection attempts failed. Retrying in 0.5s
+2026-11-24 09:52:36,350 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 2/4): All connection attempts failed. Retrying in 1.0s
+2026-11-24 09:52:37,432 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 3/4): All connection attempts failed. Retrying in 2.0s
+2026-11-24 09:52:39,468 | ERROR    | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed after 4 attempts.
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+    yield
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 394, in handle_async_request
+    resp = await self._pool.handle_async_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 256, in handle_async_request
+    raise exc from None
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 236, in handle_async_request
+    response = await connection.handle_async_request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 101, in handle_async_request
+    raise exc
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 78, in handle_async_request
+    stream = await self._connect(request)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 124, in _connect
+    stream = await self._network_backend.connect_tcp(**kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/auto.py", line 31, in connect_tcp
+    return await self._backend.connect_tcp(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/anyio.py", line 113, in connect_tcp
+    with map_exceptions(exc_map):
+         ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_exceptions.py", line 14, in map_exceptions
+    raise to_exc(exc) from exc
+httpcore.ConnectError: All connection attempts failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/app/COMMON/helper_handler.py", line 49, in _request_with_retry
+    response = await client.request(method=method, url=url, **kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1540, in request
+    return await self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1629, in send
+    response = await self._send_handling_auth(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1657, in _send_handling_auth
+    response = await self._send_handling_redirects(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1694, in _send_handling_redirects
+    response = await self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1730, in _send_single_request
+    response = await transport.handle_async_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 393, in handle_async_request
+    with map_httpcore_exceptions():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx.ConnectError: All connection attempts failed
+2026-11-24 09:52:39,969 | ERROR    | APP | root | Failed to fetch restaurant resblhblt7z9a — network/server error
+2026-11-24 09:52:39,970 | ERROR    | APP | root | Restaurant resblhblt7z9a not found in database/cache.
+2026-11-24 09:52:58,831 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-24 09:52:58.830914
+2026-11-24 09:52:58,846 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 1/4): All connection attempts failed. Retrying in 0.5s
+2026-11-24 09:52:59,358 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 2/4): All connection attempts failed. Retrying in 1.0s
+2026-11-24 09:53:00,368 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 3/4): All connection attempts failed. Retrying in 2.0s
+2026-11-24 09:53:02,378 | ERROR    | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed after 4 attempts.
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+    yield
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 394, in handle_async_request
+    resp = await self._pool.handle_async_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 256, in handle_async_request
+    raise exc from None
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 236, in handle_async_request
+    response = await connection.handle_async_request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 101, in handle_async_request
+    raise exc
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 78, in handle_async_request
+    stream = await self._connect(request)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 124, in _connect
+    stream = await self._network_backend.connect_tcp(**kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/auto.py", line 31, in connect_tcp
+    return await self._backend.connect_tcp(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/anyio.py", line 113, in connect_tcp
+    with map_exceptions(exc_map):
+         ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_exceptions.py", line 14, in map_exceptions
+    raise to_exc(exc) from exc
+httpcore.ConnectError: All connection attempts failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/app/COMMON/helper_handler.py", line 49, in _request_with_retry
+    response = await client.request(method=method, url=url, **kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1540, in request
+    return await self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1629, in send
+    response = await self._send_handling_auth(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1657, in _send_handling_auth
+    response = await self._send_handling_redirects(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1694, in _send_handling_redirects
+    response = await self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1730, in _send_single_request
+    response = await transport.handle_async_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 393, in handle_async_request
+    with map_httpcore_exceptions():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx.ConnectError: All connection attempts failed
+2026-11-24 09:53:02,384 | ERROR    | APP | root | Failed to fetch restaurant resblhblt7z9a — network/server error
+2026-11-24 09:53:02,384 | ERROR    | APP | root | Restaurant resblhblt7z9a not found in database/cache.

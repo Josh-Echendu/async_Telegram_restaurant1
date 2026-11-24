@@ -181,7 +181,7 @@ TRANSACTION_TYPE = (
     ('cash', 'CASH'),
     ('pos', 'POS'),
     ('card', 'CARD'),
-    ('transfer', 'Transfer'),
+    ('transfer', 'Bank Transfer'),
 )
 
 class CheckoutSession(models.Model):

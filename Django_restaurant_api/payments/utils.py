@@ -1,16 +1,48 @@
 import json
 import redis
-from decimal import Decimal
 from django.utils import timezone
 from django.conf import settings
 from orders.models import OrderBatch, CheckoutSession
 from django.db import transaction
+from orders.tasks import send_receipt_safe
+from decimal import Decimal, ROUND_DOWN
+from .models import LedgerEntry
+
 
 redis_client = redis.Redis.from_url(settings.REDIS_URL)
 
 
-@transaction.atomic
 
+
+def create_ledger_entry(session, payment_method):
+    
+    # Determine the gross amount based on how it was paid
+    gross = Decimal(str(session.amount_received or session.expected_amount))
+    
+    if gross <= 0:
+        return
+
+    fee = (gross * Decimal('0.01')).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
+    net = gross - fee
+    
+    # Determine status based on payment method
+    status = 'pending_payout' if payment_method == 'transfer' else 'pending_invoice'
+
+    LedgerEntry.objects.get_or_create(
+        checkout_session=session,
+        defaults={
+            'restaurant': session.restaurant,
+            'payment_method': payment_method,
+            'gross_amount': gross,
+            'platform_fee': fee,
+            'net_amount': net,
+            'status': status
+        }
+    )
+
+
+
+@transaction.atomic
 def process_squad_payment_status(session, squad_status, amount_received=None, webhook_payload=None):
     """
     Reusable function to handle a payment status update from Squad.
@@ -60,6 +92,13 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
             session.dine_session.status = 'expired'
             session.dine_session.save(update_fields=['status'])
 
+        # =====================================================================
+        # 👇 HERE IS THE MAGIC: CREATE THE LEDGER ENTRY
+        # =====================================================================
+        # Since this is a webhook/requery, the payment method is definitely 'transfer'
+        create_ledger_entry(session, payment_method='transfer')
+
+
         # 1. Fetches participants and their users in ONE query
         participants = list(
             session.dine_session.participants
@@ -77,9 +116,11 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
 
             if redis_key:
                 redis_client.delete(redis_key)
+            
 
         # 3. Wrap the list comprehension in transaction.on_commit
         transaction.on_commit(lambda: [clear_user_session(session, p) for p in participants])
+        transaction.on_commit(lambda: send_receipt_safe.delay(session.id))
 
     elif squad_status in ['mismatch', 'expired']:
         # Keep the session open but reset the in_progress flag so they can retry
@@ -114,6 +155,17 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     transaction.on_commit(push_to_redis)
     
     return True
+
+
+# The 24-Hour Delay Rule: Do not send money to restaurants instantly. Let the money sit in your Squad account for 24 to 48 hours. This gives you a buffer window to catch any immediate disputes or refund requests before the money leaves your hands.
+
+# Keep a 5% Rollover: When you calculate what to pay a restaurant, hold back 5% of their earnings. If they earned ₦100,000, pay them ₦95,000. Keep the ₦5,000 in your platform account. This acts as your mini-reserve for chargebacks without you having to build a complex escrow system.
+
+# The Daily Celery Cron Job: Just like your reconcile_pending_payments, write ONE simple Celery task that runs at 2:00 AM every day. It loops through all restaurants, sums up their paid orders from yesterday, subtracts your platform fee and the 5% holdback, and calls the Squad Transfer API.
+
+# Manual Override: Build a simple button in your Django Admin that says "Force Payout". If the Celery job fails, or a restaurant is screaming on WhatsApp, you can log in, click the button, and send the money manually.
+
+
 
 
 
