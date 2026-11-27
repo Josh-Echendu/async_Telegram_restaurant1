@@ -4,14 +4,11 @@ from django.utils import timezone
 from django.conf import settings
 from orders.models import OrderBatch, CheckoutSession
 from django.db import transaction
-from orders.tasks import send_receipt_safe
 from decimal import Decimal, ROUND_DOWN
 from .models import LedgerEntry
 
 
 redis_client = redis.Redis.from_url(settings.REDIS_URL)
-
-
 
 
 def create_ledger_entry(session, payment_method):
@@ -117,10 +114,9 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
             if redis_key:
                 redis_client.delete(redis_key)
             
-
-        # 3. Wrap the list comprehension in transaction.on_commit
-        transaction.on_commit(lambda: [clear_user_session(session, p) for p in participants])
-        transaction.on_commit(lambda: send_receipt_safe.delay(session.id))
+        if session.service_mode == 'dine_in':
+            # 3. Wrap the list comprehension in transaction.on_commit
+            transaction.on_commit(lambda: [clear_user_session(session, p) for p in participants])
 
     elif squad_status in ['mismatch', 'expired']:
         # Keep the session open but reset the in_progress flag so they can retry
@@ -155,19 +151,6 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     transaction.on_commit(push_to_redis)
     
     return True
-
-
-# The 24-Hour Delay Rule: Do not send money to restaurants instantly. Let the money sit in your Squad account for 24 to 48 hours. This gives you a buffer window to catch any immediate disputes or refund requests before the money leaves your hands.
-
-# Keep a 5% Rollover: When you calculate what to pay a restaurant, hold back 5% of their earnings. If they earned ₦100,000, pay them ₦95,000. Keep the ₦5,000 in your platform account. This acts as your mini-reserve for chargebacks without you having to build a complex escrow system.
-
-# The Daily Celery Cron Job: Just like your reconcile_pending_payments, write ONE simple Celery task that runs at 2:00 AM every day. It loops through all restaurants, sums up their paid orders from yesterday, subtracts your platform fee and the 5% holdback, and calls the Squad Transfer API.
-
-# Manual Override: Build a simple button in your Django Admin that says "Force Payout". If the Celery job fails, or a restaurant is screaming on WhatsApp, you can log in, click the button, and send the money manually.
-
-
-
-
 
 
 import logging
@@ -252,3 +235,75 @@ def check_squad_transaction_status(transaction_reference, max_retries=3):
         transaction_reference, max_retries,
     )
     return 'pending', None, []
+
+
+
+
+
+def push_disbursement_to_telegram_stream(restaurant, transfer_total, platform_fee, net_payout):
+    owner_telegram_username = restaurant.owner_telegram_username
+
+    if not owner_telegram_username:
+        return 
+
+    # Ensure the username has the @ symbol for Pyrogram
+    if not owner_telegram_username.startswith('@'):
+        owner_telegram_username = f"@{owner_telegram_username}"
+
+    payload = {
+        "event_type": "DAILY_DISBURSEMENT",
+        "status": "success",
+        "restaurant_id": restaurant.id,
+        "restaurant_name": restaurant.name,
+        "account_number": restaurant.account_number,
+        "bank_name": restaurant.bank_name,
+
+        # ONLY TRANSFER AMOUNTS
+        "transfer_total": f"{transfer_total:,.2f}",
+        "platform_fee": f"{platform_fee:,.2f}",
+        "net_amount": f"{net_payout:,.2f}",
+        
+        "owner_telegram_username": owner_telegram_username
+    }
+
+    redis_client.xadd(
+        "telegram:daily_disbursement",
+        {"data": json.dumps(payload)},
+        maxlen=2000,
+        approximate=True 
+    )
+
+
+
+def push_invoice_reminder_to_telegram_stream(invoice, message_type, reminder_day, days_remaining):
+    restaurant = invoice.restaurant
+    owner_telegram_username = restaurant.owner_telegram_username
+
+    if not owner_telegram_username:
+        return 
+
+    if not owner_telegram_username.startswith('@'):
+        owner_telegram_username = f"@{owner_telegram_username}"
+
+    payload = {
+        "event_type": "INVOICE_REMINDER",
+        "message_type": message_type, # "REMINDER", "URGENT", "FINAL_WARNING"
+        "reminder_day": reminder_day,
+        "days_remaining": max(0, days_remaining), # Prevent negative numbers
+        
+        "restaurant_id": restaurant.id,
+        "restaurant_name": restaurant.name,
+        "owner_telegram_username": owner_telegram_username,
+        
+        "month": invoice.month.strftime("%B %Y"),
+        "amount_due": f"{invoice.total_amount_due:,.2f}",
+        "due_date": invoice.due_date.strftime("%d %b %Y"),
+        "invoice_id": invoice.invoice_id
+    }
+
+    redis_client.xadd(
+        "telegram:invoice_reminders", # 👈 NEW ISOLATED STREAM
+        {"data": json.dumps(payload)},
+        maxlen=2000 
+    )
+

@@ -5,7 +5,7 @@ from django.utils import timezone
 from decimal import Decimal
 
 class LedgerEntry(models.Model):
-    
+
     PAYMENT_METHODS = (
         ('transfer', 'Bank Transfer'),
         ('cash', 'Cash'),
@@ -99,13 +99,20 @@ class Payout(models.Model):
         help_text="When the bank successfully confirmed the transfer."
     )
 
+ALPHABET = "abcdefghijklmnopqrstuvwxyz123456789"
+from shortuuid.django_fields import ShortUUIDField
+
+
 class AuditInvoice(models.Model):
     STATUS_CHOICES = (
         ('pending', 'Pending Payment'),
         ('paid', 'Paid'),
         ('overdue', 'Overdue'),
     )
-    
+
+    invoice_id = ShortUUIDField(unique=True, length=35, alphabet=ALPHABET, prefix='INV_')
+    transaction_ref = 
+
     restaurant = models.ForeignKey(
         'restaurants.Restaurant', 
         on_delete=models.PROTECT, 
@@ -118,7 +125,7 @@ class AuditInvoice(models.Model):
     cash_pos_fee = models.DecimalField(
         max_digits=12, 
         decimal_places=2,
-        help_text="The accumulated 1% fee from Cash and POS orders for that month."
+        help_text="The accumulated (1%) fee from Cash and POS orders for that month."
     ) 
     retainer_shortfall = models.DecimalField(
         max_digits=12, 
@@ -138,6 +145,11 @@ class AuditInvoice(models.Model):
         db_index=True,
         help_text="The payment status of this invoice (Pending, Paid, or Overdue)."
     )
+
+    last_reminder_day = models.PositiveSmallIntegerField(default=0,
+        help_text="Tracks the last reminder sent (0, 2, 4, 6) to prevent sending duplicate messages."
+    )
+
     due_date = models.DateField(
         help_text="The deadline for payment. If missed, their Telegram/WhatsApp bot will be locked."
     )

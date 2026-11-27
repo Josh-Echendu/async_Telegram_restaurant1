@@ -652,6 +652,7 @@ class OrderPreviewAPIView(APIView):
 
             
             amounts = calculate_payment_amounts(total_price, 'delivery', restaurant)
+            print("preview amount: ", amounts)
 
             # 8️⃣ Ensure delivery_fee is Decimal
             delivery_fee = Decimal(str(restaurant.delivery_fee)) if restaurant.delivery_fee else Decimal('0.00')
@@ -674,9 +675,11 @@ class OrderPreviewAPIView(APIView):
             data = {
                 "success": True,
                 "delivery_fee": delivery_fee,
-                "subtotal": total_price,
                 "vat": amounts['vat'],
-                "total": amounts['grand_total'],
+
+                "subtotal": total_price,
+                "transfer_total": amounts['transfer_total'],
+                "fee_total": math.ceil((amounts['transfer_total'] - total_price) - delivery_fee), 
 
                 # Restaurant Fields
                 "prep_time_minutes": max_prep_time,
@@ -738,7 +741,6 @@ class OrderBatchListCreateAPIView(APIView):
             delivery_info = request.data.get("delivery_info")   # ← NEW for delivery            
             platform = (request.data.get('platform') or "").lower()
             payment_method = (request.data.get("payment_method") or "").lower()
-            room_number = request.data.get('room_number')
 
         except (TypeError, ValueError) as e:
             return Response({"error": f"Invalid data: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
@@ -881,7 +883,6 @@ class OrderBatchListCreateAPIView(APIView):
                 service_mode=service_mode, 
                 delivery_info=delivery_info,
                 platform=platform,
-                room_number=room_number,
                 payment_method=payment_method,
                 delivery_fee=delivery_fee ,
                 amounts=amounts,
@@ -1000,7 +1001,7 @@ class OrderBatchListCreateAPIView(APIView):
     def create_order_session(
             self, restaurant, user, service_mode, platform, payment_method,
             amounts, business_type, dine_session=None,
-            room_number=None, delivery_info=None, delivery_fee=None
+            delivery_info=None, delivery_fee=None
         ):
 
         final_amount = Decimal('0.00')

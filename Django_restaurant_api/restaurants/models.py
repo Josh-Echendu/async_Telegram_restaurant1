@@ -47,7 +47,6 @@ SERVICE_MODE_CHOICES = (
 BUSINESS_TYPE = (
     ("restaurant", "Restaurant"),
     ("vendor", "Vendor"),
-    ("hotel", "Hotel"),
 )
 
 class Restaurant(models.Model):
@@ -142,23 +141,6 @@ class Restaurant(models.Model):
     is_facebook_active = models.BooleanField(default=False, db_index=True,
         help_text="Whether Facebook bot is active"
     )
-
-    # # ========== INSTAGRAM MESSAGING ==========
-    # instagram_business_account_id = models.CharField(max_length=255, null=True, blank=True,
-    #     help_text="Instagram Business Account ID (IGSID)"
-    # )
-
-    # instagram_access_token = EncryptedCharField(max_length=500, null=True, blank=True,
-    #     help_text="Instagram Graph API Access Token"
-    # )
-
-    # instagram_username = models.CharField(max_length=255, null=True, blank=True,
-    #     help_text="Instagram username (e.g. restaurant_name)"
-    # )
-
-    # is_instagram_active = models.BooleanField(default=False, db_index=True,
-    #     help_text="Whether Instagram Messaging is active"
-    # )
 
     # ========== SHARED FIELDS ==========
     is_accepting_orders = models.BooleanField(default=True)
@@ -499,7 +481,7 @@ class RestaurantMembership(models.Model):
     )
 
     # AdminUser (Google Login) - Nullable for customers
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='memberships', null=True, blank=True)
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='memberships', null=True, blank=True)
     
     # TelegramUser (Bot) - Nullable for staff
     customer_user = models.ForeignKey(TelegramUser, on_delete=models.CASCADE, related_name='customer_memberships', null=True, blank=True)

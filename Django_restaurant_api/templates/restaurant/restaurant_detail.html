@@ -382,8 +382,8 @@
   showPricePreview: false,
   priceBreakdown: {
       subtotal: 0,
-      vat: 0,
-      total: 0,
+      fee_total: 0,
+      transfer_total: 0,
       prep_time: 0,           // ← ADD THIS
       prep_time_display: ''   // ← ADD THIS
   },
@@ -1800,14 +1800,15 @@
                 // Store the price breakdown
                 this.priceBreakdown = {
                     subtotal: data.subtotal,
-                    vat: data.vat,
+                    fee_total: data.fee_total,
+                    transfer_total: data.transfer_total,
                     delivery_fee: data.delivery_fee,
-                    total: data.total,
                     prep_time: data.prep_time_minutes,
                     prep_time_display: data.prep_time_display,
                     prep_days: data.prep_days,
                     prep_days_display: data.prep_days_display,
                 };
+
 
                 this.isPreviewLoading = false;
                 this.showDeliveryForm = false;
@@ -2710,7 +2711,7 @@ class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
             <i class="fas fa-calculator text-green-600 text-lg"></i>
             <div>
               <p class="text-xs text-green-600 font-medium">TOTAL AMOUNT</p>
-              <p class="text-2xl sm:text-3xl font-extrabold text-green-700">₦<span x-text="formatPrice(priceBreakdown.total)"></span></p>
+              <p class="text-2xl sm:text-3xl font-extrabold text-green-700">₦<span x-text="formatPrice(priceBreakdown.transfer_total)"></span></p>
             </div>
           </div>
           <div class="text-right">
@@ -2751,11 +2752,11 @@ class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
           <div class="flex items-center gap-2">
             <i class="fas fa-percent text-amber-500 text-sm w-5"></i>
             <div>
-              <span class="text-sm font-medium text-gray-700">VAT (7.5%)</span>
+              <span class="text-sm font-medium text-gray-700">VAT (7.5%) + Fee</span>
               <span class="text-xs text-[#6f7c91] block sm:inline sm:ml-2">Value Added Tax</span>
             </div>
           </div>
-          <span class="text-sm font-semibold text-amber-600 whitespace-nowrap ml-2">+₦<span x-text="formatPrice(priceBreakdown.vat)"></span></span>
+          <span class="text-sm font-semibold text-amber-600 whitespace-nowrap ml-2">+₦<span x-text="formatPrice(priceBreakdown.fee_total)"></span></span>
         </div>
         
         <!-- Delivery Fee -->
@@ -2853,7 +2854,7 @@ class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
         <i class="fas fa-university text-lg"></i>
         <div class="text-left">
           <p class="text-sm font-bold">Pay with Transfer</p>
-          <p class="text-xs opacity-80">₦<span x-text="formatPrice(priceBreakdown.total)"></span></p>
+          <p class="text-xs opacity-80">₦<span x-text="formatPrice(priceBreakdown.transfer_total)"></span></p>
         </div>
       </button>
 

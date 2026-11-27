@@ -646,3 +646,167 @@ Traceback (most recent call last):
 httpx.ConnectError: All connection attempts failed
 2026-11-24 09:53:02,384 | ERROR    | APP | root | Failed to fetch restaurant resblhblt7z9a — network/server error
 2026-11-24 09:53:02,384 | ERROR    | APP | root | Restaurant resblhblt7z9a not found in database/cache.
+2026-11-25 14:22:38,858 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 14:22:38.843108
+2026-11-25 14:22:43,517 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 1/4): All connection attempts failed. Retrying in 0.5s
+2026-11-25 14:22:44,030 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 2/4): All connection attempts failed. Retrying in 1.0s
+2026-11-25 14:22:45,051 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 3/4): All connection attempts failed. Retrying in 2.0s
+2026-11-25 14:22:47,064 | ERROR    | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed after 4 attempts.
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+    yield
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 394, in handle_async_request
+    resp = await self._pool.handle_async_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 256, in handle_async_request
+    raise exc from None
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 236, in handle_async_request
+    response = await connection.handle_async_request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 101, in handle_async_request
+    raise exc
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 78, in handle_async_request
+    stream = await self._connect(request)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 124, in _connect
+    stream = await self._network_backend.connect_tcp(**kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/auto.py", line 31, in connect_tcp
+    return await self._backend.connect_tcp(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/anyio.py", line 113, in connect_tcp
+    with map_exceptions(exc_map):
+         ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_exceptions.py", line 14, in map_exceptions
+    raise to_exc(exc) from exc
+httpcore.ConnectError: All connection attempts failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/app/COMMON/helper_handler.py", line 49, in _request_with_retry
+    response = await client.request(method=method, url=url, **kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1540, in request
+    return await self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1629, in send
+    response = await self._send_handling_auth(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1657, in _send_handling_auth
+    response = await self._send_handling_redirects(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1694, in _send_handling_redirects
+    response = await self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1730, in _send_single_request
+    response = await transport.handle_async_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 393, in handle_async_request
+    with map_httpcore_exceptions():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx.ConnectError: All connection attempts failed
+2026-11-25 14:22:47,134 | ERROR    | APP | root | Failed to fetch restaurant resblhblt7z9a — network/server error
+2026-11-25 14:22:47,137 | ERROR    | APP | root | Restaurant resblhblt7z9a not found in database/cache.
+2026-11-25 14:22:56,916 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 14:22:56.916481
+2026-11-25 14:22:56,931 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 1/4): All connection attempts failed. Retrying in 0.5s
+2026-11-25 14:22:57,444 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 2/4): All connection attempts failed. Retrying in 1.0s
+2026-11-25 14:22:58,453 | WARNING  | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed (attempt 3/4): All connection attempts failed. Retrying in 2.0s
+2026-11-25 14:23:00,462 | ERROR    | APP | root | Request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ failed after 4 attempts.
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+    yield
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 394, in handle_async_request
+    resp = await self._pool.handle_async_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 256, in handle_async_request
+    raise exc from None
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 236, in handle_async_request
+    response = await connection.handle_async_request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 101, in handle_async_request
+    raise exc
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 78, in handle_async_request
+    stream = await self._connect(request)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_async/connection.py", line 124, in _connect
+    stream = await self._network_backend.connect_tcp(**kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/auto.py", line 31, in connect_tcp
+    return await self._backend.connect_tcp(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_backends/anyio.py", line 113, in connect_tcp
+    with map_exceptions(exc_map):
+         ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpcore/_exceptions.py", line 14, in map_exceptions
+    raise to_exc(exc) from exc
+httpcore.ConnectError: All connection attempts failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/app/COMMON/helper_handler.py", line 49, in _request_with_retry
+    response = await client.request(method=method, url=url, **kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1540, in request
+    return await self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1629, in send
+    response = await self._send_handling_auth(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1657, in _send_handling_auth
+    response = await self._send_handling_redirects(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1694, in _send_handling_redirects
+    response = await self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_client.py", line 1730, in _send_single_request
+    response = await transport.handle_async_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 393, in handle_async_request
+    with map_httpcore_exceptions():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx.ConnectError: All connection attempts failed
+2026-11-25 14:23:00,473 | ERROR    | APP | root | Failed to fetch restaurant resblhblt7z9a — network/server error
+2026-11-25 14:23:00,473 | ERROR    | APP | root | Restaurant resblhblt7z9a not found in database/cache.
+2026-11-25 14:31:23,370 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 14:31:23.366946
+2026-11-25 14:31:24,503 | INFO     | APP | httpx | HTTP Request: GET http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ "HTTP/1.1 200 OK"
+2026-11-25 14:31:24,541 | INFO     | APP | root | API request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ succeeded (attempt 1/4) - status 200
+2026-11-25 14:31:24,555 | INFO     | APP | root | Fetched fresh data for restaurant resblhblt7z9a: open_time=09:00:00, close_time=19:00:00, is_closed=False
+2026-11-25 14:31:24,560 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 14:31:39,334 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 14:31:39.334623
+2026-11-25 14:31:39,647 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 15:16:24,234 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 15:16:24.213616
+2026-11-25 15:16:25,568 | INFO     | APP | httpx | HTTP Request: GET http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ "HTTP/1.1 200 OK"
+2026-11-25 15:16:25,594 | INFO     | APP | root | API request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ succeeded (attempt 1/4) - status 200
+2026-11-25 15:16:25,610 | INFO     | APP | root | Fetched fresh data for restaurant resblhblt7z9a: open_time=09:00:00, close_time=19:00:00, is_closed=False
+2026-11-25 15:16:25,616 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 15:16:53,824 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 15:16:53.824317
+2026-11-25 15:16:53,845 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 15:24:59,634 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 15:24:59.585633
+2026-11-25 15:25:02,756 | INFO     | APP | httpx | HTTP Request: GET http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ "HTTP/1.1 200 OK"
+2026-11-25 15:25:02,855 | INFO     | APP | root | API request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ succeeded (attempt 1/4) - status 200
+2026-11-25 15:25:02,921 | INFO     | APP | root | Fetched fresh data for restaurant resblhblt7z9a: open_time=09:00:00, close_time=19:00:00, is_closed=False
+2026-11-25 15:25:02,935 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 15:25:25,318 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 15:25:25.318181
+2026-11-25 15:25:25,332 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 15:25:29,026 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 15:25:29.026091
+2026-11-25 15:25:29,040 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 15:33:23,910 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 15:33:23.894867
+2026-11-25 15:33:24,794 | INFO     | APP | httpx | HTTP Request: GET http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ "HTTP/1.1 200 OK"
+2026-11-25 15:33:24,821 | INFO     | APP | root | API request to http://web:8000/restaurants/internal/telegram/resblhblt7z9a/ succeeded (attempt 1/4) - status 200
+2026-11-25 15:33:24,841 | INFO     | APP | root | Fetched fresh data for restaurant resblhblt7z9a: open_time=09:00:00, close_time=19:00:00, is_closed=False
+2026-11-25 15:33:24,850 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}
+2026-11-25 15:33:38,030 | INFO     | APP | root | Received webhook for RID from restaurant group : resblhblt7z9a at 2026-11-25 15:33:38.030100
+2026-11-25 15:33:38,051 | INFO     | APP | root | ...............restaurant_josh: {'rid': 'resblhblt7z9a', 'bot_token': '8729064463:AAEF6U4QLtC06JC9ypvDGWaHkxC4caO5eNA', 'bot_name': 'HungryBelly', 'image': None, 'webhook_secret_token': '3d881520-0623-4496-a9c3-4157ad6ea638', 'is_bot_active': True, 'is_accepting_orders': True, 'service_mode': 'both', 'business_type': 'restaurant', 'max_tables': 10, 'open_time': '09:00:00', 'close_time': '19:00:00', 'time_zone': 'Africa/Lagos', 'vendor_type': None, 'is_closed': False, 'kitchen_chat_id': -1003786946727, 'wa_token': None, 'wa_phone_id': None, 'wa_waba_id': None, 'is_wa_active': False, 'fb_token': None, 'fb_page_id': None, 'is_fb_active': False}

@@ -1,4 +1,4 @@
- SaaS Fraud Audit System.
+VENDOR DASHBOARD: SaaS Fraud Audit System.
 
 
 You have hit the absolute nail on the head. What you've just described is the difference between a **feature** and a **business**.
@@ -146,6 +146,57 @@ The "Minimum Retainer": To protect yourself, you add a small base fee (e.g., ₦
 
 
 
+
+
+
+Email/TELEGRAM:
+On the 1st of the month, you generate the invoice for the Cash/POS fees + the Retainer shortfall.
+You send them a message: "Please click this link to pay your monthly audit invoice of ₦30,000."
+They open the link, see the exact breakdown (e.g., 10k for Cash, 10k for POS, 10k retainer top-up), and they pay it via a standard checkout page
+
+
+# Telegram:
+Day 1 (The Invoice): Automated message via WhatsApp/Telegram. "Hello [Restaurant Name], your audit invoice for [Month] is ready. Total due: ₦X. You have 7 days to settle."
+
+Day 3 (The Friendly Nudge): "Hi [Owner], just a quick reminder that your invoice for [Month] is due in 4 days. Please settle to avoid service interruption."
+
+Day 5 (The Final Warning): "⚠️ FINAL NOTICE: Your invoice is due in 2 days. If unpaid by midnight on the 8th, your WhatsApp/Telegram bot will be temporarily disabled."
+
+Day 7 (The Last Chance): "🚨 [Restaurant Name], your bot will be locked at 8 AM tomorrow. Pay now to keep receiving orders."
+
+
+# HardLock:
+Hard Lock: (What we discussed earlier) The bot completely stops taking orders.
+
+
+
+
+# The 24-Hour Delay Rule: Do not send money to restaurants instantly. Let the money sit in your Squad account for 24 to 48 hours. This gives you a buffer window to catch any immediate disputes or refund requests before the money leaves your hands.
+
+# Keep a 5% Rollover: When you calculate what to pay a restaurant, hold back 5% of their earnings. If they earned ₦100,000, pay them ₦95,000. Keep the ₦5,000 in your platform account. This acts as your mini-reserve for chargebacks without you having to build a complex escrow system.
+
+# The Daily Celery Cron Job: Just like your reconcile_pending_payments, write ONE simple Celery task that runs at 2:00 AM every day. It loops through all restaurants, sums up their paid orders from yesterday, subtracts your platform fee and the 5% holdback, and calls the Squad Transfer API.
+
+# Manual Override: Build a simple button in your Django Admin that says "Force Payout". If the Celery job fails, or a restaurant is screaming on WhatsApp, you can log in, click the button, and send the money manually.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+PROMPT:
 SO NOW BUILD ME THE PRODUCTION GRADE, ROBUST, ENTERPRISE GRADE LEDGER SYSTEM AND NOTE I CHARGE 1% OF EVERY CHECKOUT_SESSION SIMPLE AS THAT WETHER PAID OR NOT AND THEY WOULD BE DISBURSED BY A CRON JOB THAT RUNS EVERY DAY BY 6AM FOLLOWING THIS APPROACH: How the Cron Job handles this:
 1. The Monthly Invoice (Handling the Cash/POS)
 Because you only hold the Bank Transfer money in your Squad account, you cannot instantly deduct your 1% fee from Cash or POS orders.

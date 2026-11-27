@@ -347,13 +347,13 @@ def squad_webhook(request):
 from django.http import StreamingHttpResponse
 
 
-def sse_payment_status(request, checkout_session_id):
+def sse_payment_status(request, checkout_session_id=None, invoice_id=None):
     def event_stream():
         last_status = None
         
         while True:
             try:
-                status_bytes = redis_client.get(f"payment_status:{checkout_session_id}")
+                status_bytes = redis_client.get(f"payment_status:{checkout_session_id or invoice_id}")
                 
                 if status_bytes:
                     data = json.loads(status_bytes.decode())
@@ -382,6 +382,77 @@ def sse_payment_status(request, checkout_session_id):
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'
     return response
+
+
+
+class RequeryInvoiceStatusAPIView(APIView):
+    
+    def post(self, request):
+        invoice_id = request.data.get('invoice_id')
+
+        if not invoice_id:
+            return Response({'error': 'Missing parameters'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 1. Fetch Invoice (Ultra-Fast: No Python Model created yet)
+        invoice_data = AuditInvoice.objects.filter(invoice_id=invoice_id).values('pk', 'status').first()
+
+        if not invoice_data:
+            return Response({'error': 'Invoice not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if invoice_data['status'] == 'paid':
+            return Response({'status': 'success', 'message': 'Already paid'}, status=status.HTTP_200_OK)
+
+        # 2. Re-query Squad (NO LOCKS HELD - Safe!)
+        try:
+            latest_status, amount_received, rows = check_squad_transaction_status(invoice_data.transaction_ref)
+            
+            if latest_status in ['success', 'mismatch', 'expired']:
+                
+                # 3. NOW lock the row and update it
+                with transaction.atomic():
+                    locked_invoice = (
+                        AuditInvoice.objects
+                        .select_for_update(of=('self',))
+                        .select_related('restaurant')
+                        .get(pk=invoice_data['pk'])
+                    )
+                    
+                    # Double-check idempotency inside the lock
+                    if latest_status == 'success' and locked_invoice.status != 'paid':
+                        
+                        # A. Mark invoice as paid
+                        locked_invoice.status = 'paid'
+                        locked_invoice.save(update_fields=['status'])
+                        
+                        # B. Unlock the restaurant
+                        restaurant = locked_invoice.restaurant
+                        restaurant.is_bot_active = True
+                        restaurant.is_whatsapp_active = True
+                        restaurant.save(update_fields=['is_bot_active', 'is_wa_active'])
+                        
+                        # C. Trigger Telegram Unlock Message (Optional, if you built this)
+                        # transaction.on_commit(lambda: push_unlock_message_to_telegram_stream(restaurant))
+
+                # 4. Push to Redis so the frontend SSE picks it up instantly
+                redis_client.setex(
+                    f"payment_status:{transaction_ref}",
+                    600,
+                    json.dumps({
+                        "status": latest_status,
+                        "transaction_ref": transaction_ref,
+                        "message": "Invoice payment processed successfully."
+                    })
+                )
+                
+                return Response({'status': latest_status}, status=status.HTTP_200_OK)
+
+            return Response({'status': 'pending'}, status=status.HTTP_200_OK)
+
+        except Exception as e:
+            print(f"Invoice Re-query error: {e}")
+            return Response({'error': 'Failed to re-query Squad'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        
 
 
 class RequeryPaymentStatusAPIView(APIView):
@@ -668,6 +739,118 @@ class CreatePaymentSessionAPIView(APIView):
 create_payment_session = CreatePaymentSessionAPIView.as_view()
 
 
+
+from .models import AuditInvoice, Restaurant
+
+def pay_invoice_view(request, restaurant_id, invoice_id):
+
+    # 1. Fetch the restaurant and invoice
+    restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
+    invoice = get_object_or_404(AuditInvoice, invoice_id=invoice_id, restaurant=restaurant)
+
+    # 2. If already paid, show a success page
+    if invoice.status == 'paid':
+        return render(request, 'invoice_already_paid.html', {
+            'restaurant': restaurant,
+            'invoice': invoice
+        })
+
+    # 3. Format amount for display
+    amount_formatted = f"{invoice.total_amount_due:,.2f}"
+    
+    context = {
+        'restaurant': restaurant,
+        'invoice': invoice,
+        'amount_formatted': amount_formatted,
+        'month_name': invoice.month.strftime("%B %Y"),
+    }
+    
+    return render(request, 'pay_invoice.html', context)
+
+
+
+redis_client = redis.Redis.from_url(settings.REDIS_URL)
+import uuid
+
+class CreateInvoicePaymentSessionAPIView(APIView):
+    
+    def post(self, request):
+        try:
+            invoice_id = request.data.get('invoice_id')
+            restaurant_id = request.data.get('restaurant_id')
+
+            if not invoice_id or not restaurant_id:
+                return Response({'error': 'Missing parameters'}, status=status.HTTP_400_BAD_REQUEST)
+
+            restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
+            invoice = get_object_or_404(AuditInvoice, id=invoice_id, restaurant=restaurant)
+
+            if invoice.status == 'paid':
+                return Response({'error': 'Invoice is already paid'}, status=status.HTTP_400_BAD_REQUEST)
+
+            final_amount = invoice.total_amount_due
+            
+            # Generate a unique reference for Squad
+            transaction_ref = f"{invoice_id}-{uuid.uuid4().hex[:8].upper()}"
+            
+            SQUAD_DURATION = 300 # 5 minutes
+            REDIS_TTL = 240
+            
+            # Create a cache key specific to this invoice attempt
+            redis_key = f"invoice_squad_account:{invoice_id}:{transaction_ref}"
+            
+            # 1. Call Squad API
+            squad_url = "https://sandbox-api-d.squadco.com/virtual-account/initiate-dynamic-virtual-account"
+            headers = {
+                "Authorization": f"Bearer {settings.SQUAD_SECRET_KEY}",
+                "Content-Type": "application/json"
+            }
+
+            member = RestaurantMembership.objects.filter(
+                restaurant=restaurant,
+                role='owner'
+            ).select_related('user')
+            user = member.user
+
+            payload = {
+                "amount": int(final_amount * 100),
+                "transaction_ref": transaction_ref,
+                "duration": SQUAD_DURATION,
+                "email": user.email # You can fetch the owner's email from Restaurant model
+            }
+            
+            squad_response = requests.post(squad_url, json=payload, headers=headers, timeout=15)
+            squad_data = squad_response.json()
+            
+            if squad_response.status_code != 200 or not squad_data.get('success'):
+                return Response({'error': 'Failed to generate Virtual Account'}, status=status.HTTP_400_BAD_REQUEST)
+            
+            virtual_account = squad_data.get('data', {})
+            
+            # 2. Cache in Redis so the webhook can find it later
+            # The webhook should check if the ref starts with "INV-" and match it to the invoice
+            response_data = {
+                'success': True,
+                'payment_session_id': transaction_ref, # We use the transaction_ref as the SSE ID
+                'final_amount': float(final_amount),
+                'bank_name': virtual_account.get('bank', 'GTBank'),
+                'account_number': virtual_account.get('account_number'),
+                'account_name': virtual_account.get('account_name', restaurant.name),
+                'expires_in_seconds': SQUAD_DURATION,
+            }
+            
+            # Store the link between the transaction_ref and the invoice_id
+            redis_client.setex(f"invoice_ref:{transaction_ref}", 3600, str(invoice_id))
+            
+            return Response(response_data, status=status.HTTP_200_OK)
+
+        except Exception as e:
+            print(f"Invoice Session Error: {e}")
+            return Response({'error': "Internal server error"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+
+create_invoice_payment_api_view = CreateInvoicePaymentSessionAPIView.as_view()
 
 
 

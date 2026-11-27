@@ -4,7 +4,13 @@ from TELEGRAM_BOT_API.core.config import get_user_session, save_user_session
 from TELEGRAM_BOT_API.services.restaurant_cache import get_restaurant
 from pywa_async import WhatsApp
 import httpx
-from TELEGRAM_BOT_API.PYOGRAM.main import setup_restaurant_telegram
+
+
+from TELEGRAM_BOT_API.PYOGRAM.setup_telegram_group.main import setup_restaurant_telegram
+from TELEGRAM_BOT_API.PYOGRAM.disbursement.main import setup_daily_restaurant_disbursement
+from TELEGRAM_BOT_API.PYOGRAM.invoice_messaging.main import setup_invoice_reminders
+
+
 from WHATSAPP_BOT_API.manager.wa_manager import get_wa_client
 # from UNOFFICIAL_WHATSAPP_API.manager.wa_manager import get_wa_client
 # from UNOFFICIAL_WHATSAPP_API.services.restaurant_cache import get_restaurant
@@ -15,6 +21,7 @@ from COMMON.config import *
 from COMMON.logger_config import *
 import asyncio
 import socket
+import uuid
 
 
 
@@ -84,183 +91,102 @@ async def handle_telegram_update(ctx, update_data: dict, restaurant: dict):
 
 
 
+STREAM_NAME          = "telegram:setup"
+GROUP_NAME           = "telegram_workers"
+RESULTS_KEY          = "telegram:setup:results"
+MAX_PICKUP_ATTEMPTS  = 5    # XAUTOCLAIM pickups before give-up
+MAX_INTERNAL_RETRIES = 3    # retries per pickup
+LOCK_TTL             = 120  # must be > longest task
+ATTEMPT_KEY_TTL      = 3600
 
-
-
-# ARQ_WORKER/tasks.py - Add this function
-STREAM_NAME = "telegram:setup"
-GROUP_NAME = "telegram_workers"
-MAX_ATTEMPTS = 2
-
-# ------------------------------------------------------------------
-# Process one stream message
-# ------------------------------------------------------------------
 
 async def process_stream_message(message_id: str, task: dict):
 
-    restaurant_id = task["restaurant_id"]
-    restaurant_name = task["restaurant_name"]
-    bot_username = task["bot_username"]
+    # --- unpack ---
+    restaurant_id     = task["restaurant_id"]
+    restaurant_name   = task["restaurant_name"]
+    bot_username      = task["bot_username"]
     owner_telegram_id = task["owner_telegram_id"]
-    owner_name = task.get("owner_name", "Restaurant Owner")
-    service_mode = (task.get("service_mode") or "").lower()
+    owner_name        = task.get("owner_name", "Restaurant Owner")
+    service_mode      = (task.get("service_mode") or "").lower()
 
-    lock_key = f"telegram:setup:lock:{restaurant_id}"
-    
-    # FIRST: Check if lock exists
-    lock_exists = await redis_client.exists(lock_key)
-
-    if lock_exists:
-        logger.warning("Lock exists for %s, checking if it's stale", restaurant_id)
-        
-        # Delete stale lock
-        await redis_client.delete(lock_key)
-        logger.info("Deleted stale lock for %s", restaurant_id)
-        # Continue processing - DON'T increment attempt count yet!
-
-    # Track attempts for this specific message
     attempt_key = f"telegram:setup:attempts:{message_id}"
-    attempt_count = await redis_client.get(attempt_key)
-    
-    if attempt_count is None:
-        attempt_count = 1
-    else:
-        attempt_count = int(attempt_count) + 1
-    
-    # Store attempt count with 1 hour expiry
-    await redis_client.setex(attempt_key, 3600, attempt_count)
+    lock_key    = f"telegram:setup:lock:{restaurant_id}"
 
-    # If exceeded max attempts, give up and cleanup
-    if attempt_count > MAX_ATTEMPTS:
-        logger.warning(
-            "Task exceeded max attempts (%s) for restaurant %s, giving up",
-            MAX_ATTEMPTS,
-            restaurant_name
-        )
-        
-        # XACK to remove from pending list
-        # await redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
-        await redis_client.xdel(STREAM_NAME, message_id)  # Delete from Redis entirely
+    # --- 1. count pickup attempts (atomic) ---
+    attempt_count = await redis_client.incr(attempt_key)
+    await redis_client.expire(attempt_key, ATTEMPT_KEY_TTL)
 
-        
-        # Push failure result
-        await redis_client.lpush(
-            "telegram:setup:results",
-            json.dumps({
-                "restaurant_id": restaurant_id,
-                "status": "failed",
-                "error": f"Max retries exceeded ({MAX_ATTEMPTS} attempts)",
-                "attempts": attempt_count,
-                "restaurant_name": restaurant_name
-            })
-        )
-        
-        # Clean up attempt counter
+    # --- 2. give up if too many pickups ---
+    if attempt_count > MAX_PICKUP_ATTEMPTS:
+        logger.warning("Giving up | restaurant=%s | attempts=%d", restaurant_name, attempt_count)
+
+        await redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)  # clear PEL
+        await redis_client.xdel(STREAM_NAME, message_id)              # clear stream
+
+        await redis_client.lpush(RESULTS_KEY, json.dumps({
+            "restaurant_id":   restaurant_id,
+            "restaurant_name": restaurant_name,
+            "status":          "failed",
+            "error":           f"Max pickup attempts exceeded ({MAX_PICKUP_ATTEMPTS})",
+            "attempts":        attempt_count,
+        }))
         await redis_client.delete(attempt_key)
-        
-        logger.info(
-            "Cleaned up task after %s failures for restaurant %s",
-            MAX_ATTEMPTS,
-            restaurant_name
-        )
         return
 
-    logger.info(
-        "Processing Telegram setup | Restaurant=%s | Attempt=%s/%s",
-        restaurant_name,
-        attempt_count,
-        MAX_ATTEMPTS
-    )
+    # --- 3. acquire lock (atomic SET NX EX — one call, no race) ---
+    token = uuid.uuid4().hex
+    acquired = await redis_client.set(lock_key, token, nx=True, ex=LOCK_TTL)
 
-    lock_key = f"telegram:setup:lock:{restaurant_id}"
-
-    lock_acquired = await redis_client.setnx(lock_key, "processing")
-
-    if not lock_acquired:
-        logger.info(
-            "Setup already running for restaurant %s",
-            restaurant_id,
-        )
+    if not acquired:
+        logger.info("Locked by another worker | restaurant=%s", restaurant_id)
+        # Do NOT XACK. Message stays pending → XAUTOCLAIM retries it later.
         return
 
-    await redis_client.expire(lock_key, 20)
-
+    # --- 4. do the work, with internal retries ---
     try:
-
-        # Internal retry loop (3 attempts per worker pickup)
-        for retry_attempt in range(3):
-
+        for retry in range(1, MAX_INTERNAL_RETRIES + 1):
             try:
-
-                logger.info(
-                    "Processing Telegram setup | Restaurant=%s | Retry=%s/3",
-                    restaurant_name,
-                    retry_attempt + 1,
-                )
+                logger.info("Processing | restaurant=%s | retry=%d/%d | attempt=%d/%d",
+                            restaurant_name, retry, MAX_INTERNAL_RETRIES,
+                            attempt_count, MAX_PICKUP_ATTEMPTS)
 
                 result = await setup_restaurant_telegram(
-                    restaurant_name=restaurant_name,
-                    bot_username=bot_username,
-                    owner_telegram_id=owner_telegram_id,
-                    owner_name=owner_name,
-                    service_mode=service_mode,
+                    restaurant_name   = restaurant_name,
+                    bot_username      = bot_username,
+                    owner_telegram_id = owner_telegram_id,
+                    owner_name        = owner_name,
+                    service_mode      = service_mode,
                 )
 
-                # --------------------------------------------------
-                # SUCCESS
-                # --------------------------------------------------
-
-                # XACK = "I finished this job."
+                # --- SUCCESS ---
                 await redis_client.xack(STREAM_NAME, GROUP_NAME, message_id)
-
-                # Push success result
-                await redis_client.lpush(
-                    "telegram:setup:results",
-                    json.dumps(
-                        {
-                            "restaurant_id": restaurant_id,
-                            "status": "success",
-                            "service_mode": service_mode,
-                            "result": result,
-                            "attempts": attempt_count,
-                        }
-                    ),
-                )
-
-                # Clean up attempt counter on success
+                await redis_client.lpush(RESULTS_KEY, json.dumps({
+                    "restaurant_id":   restaurant_id,
+                    "restaurant_name": restaurant_name,
+                    "status":          "success",
+                    "service_mode":    service_mode,
+                    "result":          result,
+                    "attempts":        attempt_count,
+                }))
                 await redis_client.delete(attempt_key)
-
-                logger.info(
-                    "Telegram setup completed | Restaurant=%s",
-                    restaurant_name,
-                )
-
+                logger.info("Success | restaurant=%s", restaurant_name)
                 return
 
-            except Exception as exc:
+            except Exception:
+                logger.exception("Retry %d/%d failed | restaurant=%s", retry, MAX_INTERNAL_RETRIES, restaurant_name)
+                if retry < MAX_INTERNAL_RETRIES:
+                    await asyncio.sleep(2 * retry)   # 2s, 4s
 
-                logger.exception(
-                    "Retry %s/3 failed for %s",
-                    retry_attempt + 1,
-                    restaurant_name,
-                )
-
-                if retry_attempt == 2:
-                    # All 3 internal retries failed
-                    # Update attempt count for next worker pickup
-                    await redis_client.setex(attempt_key, 3600, attempt_count)
-                    
-                    logger.warning(
-                        "All 3 retries exhausted for restaurant %s, will be picked up by another worker",
-                        restaurant_name
-                    )
-                    
-                    # DO NOT XACK.
-                    # Leave it pending so XAUTOCLAIM can recover it.
+        # all internal retries failed → leave pending for XAUTOCLAIM
+        logger.warning("All retries failed | restaurant=%s | will retry later",
+                       restaurant_name)
 
     finally:
-
-        await redis_client.delete(lock_key)
+        # --- 5. release lock ONLY if we still own it ---
+        current = await redis_client.get(lock_key)
+        if current == token:
+            await redis_client.delete(lock_key)
 
 
 # ------------------------------------------------------------------
@@ -350,6 +276,310 @@ async def process_telegram_setup(ctx):
 # ✅ Success → XACK
 # ❌ Temporary failure (network timeout, Telegram API down, worker crash) → leave it pending so it can be retried or reclaimed.
 # ❌ Permanent failure (bad data that will never succeed) → either move it to a dead-letter stream and XACK, or record it as permanently failed, depending on your system's design.
+
+
+
+DAILY_DISBURSEMENT_CONFIG = {
+    "STREAM_NAME" : "telegram:daily_disbursement",
+    "GROUP_NAME"  : "disbursement_workers",
+    "RESULTS_KEY" : "telegram:disbursement:results"
+}
+
+
+MAX_PICKUP_ATTEMPTS  = 5    
+MAX_INTERNAL_RETRIES = 3    
+LOCK_TTL             = 120  
+ATTEMPT_KEY_TTL      = 3600
+
+
+async def process_daily_disbursement_message(message_id: str, task_raw: dict):
+    
+    # 👇 FIX 1: Extract and parse the JSON from the "data" field
+    # If redis_client uses decode_responses=True, it's task_raw["data"]. If not, it's task_raw[b"data"]
+    raw_data = task_raw.get("data") or task_raw.get(b"data")
+    task = json.loads(raw_data)
+
+    # --- unpack ---
+    restaurant_name = task["restaurant_name"]
+    restaurant_id   = task["restaurant_id"]
+    owner_username  = task["owner_telegram_username"] 
+    bank_name       = task["bank_name"]
+    account_number  = task["account_number"]
+    transfer_total  = task["transfer_total"]
+    platform_fee    = task["platform_fee"]
+    net_amount      = task["net_amount"]
+    
+    # We use the restaurant_name as the lock key to prevent double messaging
+    lock_key = f"telegram:disbursement:lock:{restaurant_id}"
+    attempt_key = f"telegram:disbursement:attempts:{message_id}"
+
+    # --- 1. count pickup attempts (atomic) ---
+    attempt_count = await redis_client.incr(attempt_key)
+    await redis_client.expire(attempt_key, ATTEMPT_KEY_TTL) # expire in 1 hr
+
+    # --- 2. give up if too many pickups ---
+    if attempt_count > MAX_PICKUP_ATTEMPTS:
+        logger.warning("Giving up | restaurant=%s | attempts=%d", restaurant_name, attempt_count)
+
+        await redis_client.xack(DAILY_DISBURSEMENT_CONFIG.get('STREAM_NAME'), DAILY_DISBURSEMENT_CONFIG.get('GROUP_NAME'), message_id)  
+        await redis_client.xdel(DAILY_DISBURSEMENT_CONFIG.get('STREAM_NAME'), message_id)              
+
+        await redis_client.lpush(DAILY_DISBURSEMENT_CONFIG.get('RESULTS_KEY'), json.dumps({
+            "restaurant_name": restaurant_name,
+            "restaurant_id":   restaurant_id,
+            "status":          "failed",
+            "error":           f"Max pickup attempts exceeded ({MAX_PICKUP_ATTEMPTS})",
+            "attempts":        attempt_count,
+        }))
+
+        await redis_client.delete(attempt_key)
+        return
+
+    # --- 3. acquire lock ---
+    token = uuid.uuid4().hex
+    acquired = await redis_client.set(lock_key, token, nx=True, ex=LOCK_TTL)
+
+    if not acquired:
+        logger.info("Locked by another worker | restaurant=%s", restaurant_name)
+        return
+
+    # --- 4. do the work, with internal retries ---
+    try:
+        for retry in range(1, MAX_INTERNAL_RETRIES + 1):
+            try:
+                logger.info("Sending Disbursement Message | restaurant=%s | retry=%d/%d",
+                            restaurant_name, retry, MAX_INTERNAL_RETRIES
+                )
+
+                # 👇 FIX 2: Removed the 'app' argument since your setup function uses the global app
+                result = await setup_daily_restaurant_disbursement(
+                    restaurant_name=restaurant_name,
+                    owner_username=owner_username,
+                    bank_name=bank_name,
+                    account_number=account_number,
+                    transfer_total=transfer_total,
+                    platform_fee=platform_fee,
+                    net_amount=net_amount
+                )
+
+                # --- SUCCESS ---
+                await redis_client.xack(DAILY_DISBURSEMENT_CONFIG.get('STREAM_NAME'), DAILY_DISBURSEMENT_CONFIG.get('GROUP_NAME'), message_id)
+                await redis_client.lpush(DAILY_DISBURSEMENT_CONFIG.get('RESULTS_KEY'), json.dumps({
+                    "restaurant_name": restaurant_name,
+                    "restaurant_id":   restaurant_id,
+                    "status":          "success",
+                    "attempts":        attempt_count,
+                }))
+
+                await redis_client.delete(attempt_key)
+                logger.info("Success sending message | restaurant=%s", restaurant_name)
+                return
+
+            except Exception as e:
+                logger.exception("Retry %d/%d failed | restaurant=%s | Error: %s", retry, MAX_INTERNAL_RETRIES, restaurant_name, str(e))
+                if retry < MAX_INTERNAL_RETRIES:
+                    await asyncio.sleep(2 * retry)
+
+        logger.warning("All retries failed | restaurant=%s | will retry later", restaurant_name)
+
+    finally:
+        current = await redis_client.get(lock_key)
+        if current == token:
+            await redis_client.delete(lock_key)
+
+
+# ------------------------------------------------------------------
+# Main Worker
+# ------------------------------------------------------------------
+async def process_telegram_disbursements(ctx):
+    consumer_name = socket.gethostname()
+
+    logger.info("Starting Telegram Disbursement Worker: %s", consumer_name)
+
+    while True:
+        try:
+            # =====================================================
+            # STEP 1: Recover abandoned jobs first
+            # =====================================================
+            recovered_data = await redis_client.xautoclaim(
+                DAILY_DISBURSEMENT_CONFIG.get('STREAM_NAME'),
+                DAILY_DISBURSEMENT_CONFIG.get('GROUP_NAME'),
+                consumer_name,
+                min_idle_time=60000,
+                start_id="0-0",
+                count=1,
+            )
+            
+            next_start = recovered_data[0]
+            recovered_messages = recovered_data[1]
+            deleted = recovered_data[2]
+
+            if recovered_messages:
+                logger.info("Recovered %s abandoned disbursement jobs", len(recovered_messages))
+
+                for message_id, task_raw in recovered_messages:
+                    logger.info("Processing recovered message: %s", message_id)
+                    await process_daily_disbursement_message(message_id, task_raw)
+                    await asyncio.sleep(1)
+
+                continue
+
+            # =====================================================
+            # STEP 2: Wait for NEW jobs
+            # =====================================================
+            messages = await redis_client.xreadgroup(
+                groupname=DAILY_DISBURSEMENT_CONFIG.get('GROUP_NAME'),
+                consumername=consumer_name,
+                streams={DAILY_DISBURSEMENT_CONFIG.get('STREAM_NAME'): ">"},
+                count=1,
+                block=5000,
+            )
+
+            if not messages:
+                continue
+
+            for stream_name, stream_messages in messages:
+                for message_id, task_raw in stream_messages:
+                    logger.info("Processing new message: %s", message_id)
+                    await process_daily_disbursement_message(message_id, task_raw)
+
+        except Exception as e:
+            logger.exception("Telegram Disbursement Worker crashed: %s", str(e))
+            await asyncio.sleep(5)
+
+
+
+
+INVOICE_REMINDER_CONFIG = {
+    "STREAM_NAME": "telegram:invoice_reminders",
+    "GROUP_NAME": "invoice_reminder_workers",
+    "RESULTS_KEY": "telegram:invoices:results",
+}
+
+async def process_invoice_reminder_message(message_id: str, task_raw: dict):
+    
+    # Parse payload
+    raw_data = task_raw.get("data") or task_raw.get(b"data")
+    task = json.loads(raw_data)
+
+    restaurant_name = task["restaurant_name"]
+    restaurant_id   = task["restaurant_id"]
+    owner_username  = task["owner_telegram_username"]
+    message_type    = task["message_type"]
+    month           = task["month"]
+    amount_due      = task["amount_due"]
+    due_date        = task["due_date"]
+    days_remaining  = task["days_remaining"]
+    invoice_id      = task["invoice_id"]
+    
+    lock_key = f"telegram:invoice_lock:{restaurant_id}"
+    attempt_key = f"telegram:invoice_attempts:{message_id}"
+
+    # --- 1. Count pickup attempts ---
+    attempt_count = await redis_client.incr(attempt_key)
+    await redis_client.expire(attempt_key, ATTEMPT_KEY_TTL)
+
+    if attempt_count > MAX_PICKUP_ATTEMPTS:
+        await redis_client.xack(INVOICE_REMINDER_CONFIG.get('STREAM_NAME'), GROUP_NAME, message_id)  
+        await redis_client.xdel(INVOICE_REMINDER_CONFIG.get('STREAM_NAME'), message_id)   
+        await redis_client.lpush(INVOICE_REMINDER_CONFIG.get('RESULTS_KEY'), json.dumps({
+            "restaurant_name": restaurant_name,
+            "restaurant_id":   restaurant_id,
+            "status":          "failed",
+            "error":           f"Max pickup attempts exceeded ({MAX_PICKUP_ATTEMPTS})",
+            "attempts":        attempt_count,
+        }))           
+        await redis_client.delete(attempt_key)
+        return
+
+    # --- 2. Acquire lock ---
+    token = uuid.uuid4().hex
+    acquired = await redis_client.set(lock_key, token, nx=True, ex=LOCK_TTL)
+
+    if not acquired:
+        return
+
+    # --- 3. Format and Send Message ---
+    try:
+        for retry in range(1, MAX_INTERNAL_RETRIES + 1):
+            try:
+
+                result = await setup_invoice_reminders(
+                    restaurant_name=restaurant_name,
+                    owner_username=owner_username,
+                    message_type=message_type,
+                    month=month,
+                    amount_due=amount_due,
+                    due_date=due_date,
+                    days_remaining=days_remaining,
+                    invoice_id=invoice_id,
+                    restaurant_id=restaurant_id
+                )
+
+                # --- SUCCESS ---
+                await redis_client.xack(INVOICE_REMINDER_CONFIG.get('STREAM_NAME'), INVOICE_REMINDER_CONFIG.get('GROUP_NAME'), message_id)
+                await redis_client.lpush(INVOICE_REMINDER_CONFIG.get('RESULTS_KEY'), json.dumps({
+                    "restaurant_name": restaurant_name,
+                    "restaurant_id":   restaurant_id,
+                    "status":          "success",
+                    "attempts":        attempt_count,
+                }))
+                await redis_client.delete(attempt_key)
+                return
+
+            except Exception as e:
+                logger.exception("Retry %d/%d failed | restaurant=%s | Error: %s", retry, MAX_INTERNAL_RETRIES, restaurant_name, str(e))
+                if retry < MAX_INTERNAL_RETRIES:
+                    await asyncio.sleep(2 * retry)
+
+    finally:
+        current = await redis_client.get(lock_key)
+        if current == token:
+            await redis_client.delete(lock_key)
+
+
+# ------------------------------------------------------------------
+# Main Worker Loop (Add this to your ARQ startup)
+# ------------------------------------------------------------------
+async def process_telegram_invoice_reminders(ctx):
+    consumer_name = socket.gethostname()
+    logger.info("Starting Telegram Invoice Worker: %s", consumer_name)
+
+    while True:
+        try:
+            # 1. Recover abandoned
+            recovered_data = await redis_client.xautoclaim(
+                INVOICE_REMINDER_CONFIG.get('STREAM_NAME'), INVOICE_REMINDER_CONFIG.get('GROUP_NAME'), consumer_name,
+                min_idle_time=60000, start_id="0-0", count=1,
+            )
+            
+            recovered_messages = recovered_data[1]
+            if recovered_messages:
+                for message_id, task_raw in recovered_messages:
+                    await process_invoice_reminder_message(message_id, task_raw)
+                    await asyncio.sleep(1)
+                continue
+
+            # 2. Wait for new
+            messages = await redis_client.xreadgroup(
+                groupname=INVOICE_REMINDER_CONFIG.get('GROUP_NAME'), consumername=consumer_name,
+                streams={INVOICE_REMINDER_CONFIG.get('STREAM_NAME'): ">"}, count=1, block=5000,
+            )
+
+            if not messages:
+                continue
+
+            for stream_name, stream_messages in messages:
+                for message_id, task_raw in stream_messages:
+                    await process_invoice_reminder_message(message_id, task_raw)
+
+        except Exception as e:
+            logger.exception("Telegram Invoice Worker crashed: %s", str(e))
+            await asyncio.sleep(5)
+
+
+
+
 
 async def handle_whatsapp_update(ctx, update_data: dict, raw_payload: bytes, signature: str, restaurant: dict):
     """

@@ -15,9 +15,6 @@ from TELEGRAM_BOT_API.core.config import *
 RATE_LIMIT_DELAY = 2  # Seconds between API calls
 
 
-
-from COMMON.config import SESSION_STRING
-
 # Create Pyrogram client (shared across all functions)
 app = Client(
     f"/app/sessions/{SESSION_STRING}",

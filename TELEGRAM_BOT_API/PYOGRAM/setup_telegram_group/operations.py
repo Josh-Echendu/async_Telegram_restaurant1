@@ -1,4 +1,4 @@
-from .config_file import *
+from ..config_file import *
 from pyrogram.enums import ChatType, ChatMemberStatus
 from pyrogram.errors import FloodWait, RPCError
 import asyncio

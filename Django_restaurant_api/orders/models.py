@@ -258,8 +258,6 @@ class CheckoutSession(models.Model):
         ]
 
     def clean(self):
-        if self.service_mode == 'delivery' and self.room_number:
-            raise ValidationError("Delivery sessions cannot have a room number")
         if self.service_mode == 'dine_in' and self.delivery_address:
             raise ValidationError("Dine-in sessions cannot have a delivery address")
 
@@ -269,10 +267,6 @@ class CheckoutSession(models.Model):
         if self.payment_status == 'paid':
             self.is_active = False
             self.session_batches.all().update(payment_status='paid')
-
-        # Restaurant dine-in doesn't use room numbers
-        if self.restaurant.business_type == 'restaurant' and self.service_mode == 'dine_in':
-            self.room_number = None
 
         super().save(*args, **kwargs)
 
