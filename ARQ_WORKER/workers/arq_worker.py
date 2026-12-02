@@ -1,4 +1,9 @@
-from tasks import handle_whatsapp_update, handle_facebook_update, handle_telegram_update, process_telegram_setup, notify_telegram_payment_request, notify_whatsapp_payment_confirmed
+from tasks import (
+    handle_whatsapp_update, handle_facebook_update, handle_telegram_update, 
+    notify_telegram_payment_request, notify_whatsapp_payment_confirmed,
+    run_worker_loop, process_stream_message, process_daily_disbursement_message, process_invoice_reminder_message
+    )
+
 from COMMON.redis import redis_settings, redis_client
 import asyncio
 from COMMON.logger_config import *
@@ -9,42 +14,26 @@ import os
 
 async def startup(ctx):
     logger.info("🚀 STARTUP CALLED")
-    logger.info("🚀 STARTUP CALLED — launching WhatsApp processor")
-    logger.info("🚀 STARTUP CALLED — launching WhatsApp processor")  # This should print to stdout
-    
-    try:
-        # Test Redis connection
-        await ctx['redis'].ping()
-        logger.info("✅ Redis connected")
-        # asyncio.create_task(process_whatsapp_messages(ctx))
+    await ctx['redis'].ping()
 
-        asyncio.create_task(process_telegram_setup(ctx))
-        logger.info("✅ Telegram Setup connected")
+    # Launch the workers (Reusing the same loop function!)
+    asyncio.create_task(run_worker_loop("telegram:setup", "setup_workers", "telegram:setup:results", process_stream_message))
+    asyncio.create_task(run_worker_loop("telegram:daily_disbursement", "disbursement_workers", "telegram:disbursement:results", process_daily_disbursement_message))
+    asyncio.create_task(run_worker_loop("telegram:invoice_reminders", "invoice_reminder_workers", "telegram:invoices:results", process_invoice_reminder_message))
 
-    except Exception as e:
-        logger.exception(f"❌ Redis error: {e}")
+    # Create consumer groups safely
+    streams = [
+        ("telegram:setup", "setup_workers"),
+        ("telegram:daily_disbursement", "disbursement_workers"),
+        ("telegram:invoice_reminders", "invoice_reminder_workers"),
+    ]
+    for s_name, g_name in streams:
+        try:
+            await redis_client.xgroup_create(name=s_name, groupname=g_name, id="0", mkstream=True)
+        except Exception as e:
+            if "BUSYGROUP" not in str(e): raise
 
-    
-    try:
-        await redis_client.xgroup_create(
-            name="telegram:setup",
-            groupname="telegram_workers",
-            id="0",
-            mkstream=True,
-        )
 
-        logger.info(
-            "Created telegram consumer group."
-        )
-
-    except Exception as e:
-
-        if "BUSYGROUP" not in str(e):
-            raise
-
-        logger.info(
-            "Telegram consumer group already exists."
-        )
 
     # # Browser
     # try:

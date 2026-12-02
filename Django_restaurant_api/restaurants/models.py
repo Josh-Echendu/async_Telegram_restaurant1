@@ -194,42 +194,12 @@ class Restaurant(models.Model):
             self.service_mode = "delivery"
             self.max_tables = 0
 
-            # Vendor must have delivery fee
-            if not self.delivery_fee or self.delivery_fee <= 0:
-                raise ValidationError({
-                    "delivery_fee": "Vendor must set a delivery fee."
-                })
+            # # Vendor must have delivery fee
+            # if not self.delivery_fee or self.delivery_fee <= 0:
+            #     raise ValidationError({
+            #         "delivery_fee": "Vendor must set a delivery fee."
+            #     })
 
-        # ──────────────────────────────────────────────
-        # 2. HOTEL VALIDATION
-        # ──────────────────────────────────────────────
-        if self.business_type == "hotel":
-            
-            if self.hotel_service_type == "dine_in":
-                self.service_mode = "dine_in"
-
-            elif self.hotel_service_type == "room_service":
-                self.service_mode = "delivery"
-
-            elif self.hotel_service_type == "both":
-                self.service_mode = "both"
-            
-            # Hotel must have a service type
-            if not self.hotel_service_type:
-                raise ValidationError({
-                    "hotel_service_type": "Hotel must choose a service type (Dine-in, Room Service, or Both)."
-                })
-
-            # Dine-in or Both → require tables
-            if self.hotel_service_type in ["dine_in", "both"]:
-                if not self.max_tables or self.max_tables < 1:
-                    raise ValidationError({
-                        "max_tables": "Hotel with dine-in service must have at least 1 table."
-                    })
-
-            # Room Service only → no tables needed
-            elif self.hotel_service_type == "room_service":
-                self.max_tables = 0
 
         # ──────────────────────────────────────────────
         # 3. RESTAURANT VALIDATION
@@ -481,7 +451,7 @@ class RestaurantMembership(models.Model):
     )
 
     # AdminUser (Google Login) - Nullable for customers
-    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='memberships', null=True, blank=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='memberships', null=True, blank=True)
     
     # TelegramUser (Bot) - Nullable for staff
     customer_user = models.ForeignKey(TelegramUser, on_delete=models.CASCADE, related_name='customer_memberships', null=True, blank=True)

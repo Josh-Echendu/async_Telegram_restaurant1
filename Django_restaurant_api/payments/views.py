@@ -20,7 +20,8 @@ from restaurants.models import Restaurant, RestaurantMembership
 from userAuths.models import TelegramUser
 from rest_framework.response import Response  # ✅ CORRECT
 from rest_framework import status  # ✅ CORRECT
-from .models import POSConfig
+from .models import AuditInvoice
+import uuid
 from django.db.models import OuterRef, Subquery, Sum, Value, F
 from decimal import Decimal, ROUND_HALF_UP
 import math
@@ -30,7 +31,7 @@ import requests
 from .services.moniepoint import moniepoint_push_payment
 from .services.opay import opay_push_and_wait      # When ready
 from .services.palmpay import palmpay_push_and_wait    # When ready
-from .utils import check_squad_transaction_status, create_ledger_entry, process_squad_payment_status
+from .utils import check_squad_transaction_status, create_ledger_entry, process_invoice_payment_status, process_squad_payment_status
 
 
 logger = logging.getLogger(__name__)
@@ -60,148 +61,29 @@ from django.views.decorators.http import require_POST
 from .utils import check_squad_transaction_status
 from django.urls import reverse
 
-class VPayWebhookAPIView(APIView):
-
-    def post(self, request, *args, **kwargs):
-        """
-        Handle VPay payment confirmation webhook.
-        
-        VPay sends a POST request when a payment is completed.
-        We find the CheckoutSession by transactionref and mark everything as paid.
-        """
-
-        print("request data: ", request.data)
-        if not verify_vpay_webhook(request):
-            logger.warning("Webhook verification failed")
-            return JsonResponse({'status': 'error', 'message': 'Invalid signature'}, status=403)
-
-        for attempt in range(3):
-            try:
-                data = json.loads(request.body)
-                logger.debug(f"Received VPay webhook data: {data}")
-
-                transaction_ref = data.get('transactionref')
-                transaction_status = data.get('transaction_status')  # Only for card
-                amount_paid = data.get('amount')  # Amount in cents
-                fee = data.get('fee')
-                session_id = data.get('session_id')
-
-                logger.info(
-                    f"Webhook received: ref={transaction_ref}, "
-                    f"status={transaction_status}, amount={amount_paid}"
-                )
-
-                # Step 1: Find the checkout session
-                session = get_object_or_404(
-                    CheckoutSession,
-                    transaction_reference=transaction_ref
-                )
-
-                # Step 2: Determine if payment was successful
-                is_successful = False
-
-                if transaction_status is not None:  # This IS a card payment
-                    is_successful = transaction_status == 'success'
-                else:  # No transaction_status field = bank transfer
-                    is_successful = True  # Bank transfer: webhook only fires on success
-
-                if not is_successful:
-                    logger.info(f"Payment failed for session {session.session_id}")
-                    return JsonResponse({'status': 'ok', 'message': 'Recorded failed payment'})
-
-                # Step 3: Verify amount matches expected (with tolerance for rounding)
-                if session.expected_amount:
-                    expected = float(session.expected_amount)
-                    if amount_paid and abs(float(amount_paid) - expected) > 1.0:
-                        logger.warning(
-                            f"Amount mismatch for session {session.session_id}: "
-                            f"expected={expected}, received={amount_paid}"
-                        )
-                        return JsonResponse({'status': 'error', 'message': 'Amount mismatch'}, status=400)
-
-                with transaction.atomic():
-                    # Step 4: Mark session and order batch as paid
-                    session.payment_status = 'paid'
-                    session.paid_at = timezone.now()
-                    session.amount_received = amount_paid if amount_paid else None
-                    session.is_active = False
-                    session.bank_fee = fee if fee else None
-                    session.bank_choice = 'vpay'
-                    session.webhook_payload = data
-                    session.save()
-
-                    # Step 5: Update all OrderBatches in this session
-                    updated_count = OrderBatch.objects.filter(
-                        checkout_session=session
-                    ).update(payment_status='paid')
 
 
-                # Remove the user's active session from Redis
-                if session.platform == 'telegram':
-                    redis_key = f"telegram_dine_user_session:{session.restaurant.rid}:{session.telegram_user.telegram_id}"
-                elif session.platform == 'whatsapp':
-                    redis_key = f"whatsapp_dine_user_session:{session.restaurant.rid}:{session.telegram_user.whatsapp_id}"
-                else:
-                    redis_key = None
 
-                if redis_key:
-                    redis_client.delete(redis_key)
-
-                logger.info(
-                    f"Session {session.session_id} marked as paid. "
-                    f"{updated_count} order batches updated."
-                )
-
-                # Step 6: Send kitchen notification for each paid order
-                from orders.tasks import send_order_notifications
-
-                paid_batches = session.session_batches.filter(
-                    checkout_session=session,
-                    payment_status='paid'
-                )
-
-                for batch in paid_batches:
-                    if batch.restaurant and batch.telegram_user:
-                        send_order_notifications.delay(
-                            batch.restaurant.rid,
-                            batch.bid,
-                            batch.telegram_user.telegram_id,
-                        )
-                        logger.info(f"Kitchen notification queued for batch {batch.bid}")
-
-                return JsonResponse({'status': 'ok', 'message': 'Payment recorded successfully'})
-
-            except CheckoutSession.DoesNotExist:
-                logger.error(f"CheckoutSession not found for transactionref: {transaction_ref}")
-                return JsonResponse({'status': 'error', 'message': 'Session not found'}, status=404)
-
-            except Exception as e:
-                logger.exception(f"Webhook processing failed (attempt {attempt + 1}/3): {e}")
-                if attempt < 2:
-                    time.sleep(1)
-                else:
-                    return JsonResponse({'status': 'error', 'message': 'Internal error'}, status=500)
-
-        return JsonResponse({'status': 'error', 'message': 'Internal error'}, status=500)
-
-
-vpay_webhook_api_view = csrf_exempt(VPayWebhookAPIView.as_view())
-
-
-def save_session_with_unique_reference(session, max_retries=3):
-    """Save session with retry on transaction_reference collision."""
+def save_unique_reference(session=None, invoice=None, max_retries=3):
+    """Save session or invoice with retry on transaction_reference collision."""
     for attempt in range(max_retries):
+        # 👇 transaction.atomic() inside the loop is perfect
         with transaction.atomic():
             try:
-                session.transaction_reference = generate_transaction_reference(session.session_id)
-                session.save(update_fields=['transaction_reference'])
-                return session
+                if session:
+                    session.transaction_reference = generate_transaction_reference(session.session_id)
+                    session.save(update_fields=['transaction_reference'])
+                    return session
+                elif invoice:
+                    invoice.transaction_ref = generate_transaction_reference(invoice.invoice_id)
+                    invoice.save(update_fields=['transaction_ref'])
+                    return invoice
             except IntegrityError:
                 if attempt == max_retries - 1:
                     raise
-                # Generate a new reference and retry
                 continue
-    return session
+                
+    return session or invoice # 👈 Safe fallback return
 
 import math # Ensure this is imported if used elsewhere
 
@@ -267,7 +149,6 @@ def dine_in_paymentview(request, restaurant_id, session_id, platform):
     return render(request, "restaurant/dine_in_payment.html", context)
 
 
-
 @csrf_exempt
 @require_POST
 def squad_webhook(request):
@@ -307,30 +188,67 @@ def squad_webhook(request):
             print("❌ Webhook rejected: Signature mismatch")
             return HttpResponse(status=401)
 
-        # 4. Handle the status atomically
+        # 4. Handle the status atomically with prefix routing
         if squad_status in ['success', 'mismatch', 'expired']:
-            with transaction.atomic():
-                session = (
-                    CheckoutSession.objects
-                    .select_related('dine_session', 'restaurant')
-                    .filter(transaction_reference=merchant_ref)
-                    .first()
-                )
-                if session:
-
-                    # 👇 DELEGATE EVERYTHING TO THE CENTRALIZED FUNCTION
-                    process_squad_payment_status(
-                        session=session,
-                        squad_status=squad_status,
-                        amount_received=amount_received,
-                        webhook_payload=payload,
+            
+            # =====================================================================
+            # 👇 ROUTE 1: INVOICE (Starts with INV_)
+            # =====================================================================
+            if merchant_ref.startswith('INV_'):
+                with transaction.atomic():
+                    invoice = (
+                        AuditInvoice.objects
+                        .select_for_update(of=('self',))
+                        .select_related('restaurant')
+                        .filter(transaction_ref=merchant_ref)
+                        .first()
                     )
                     
-                    print(f"✅ Webhook processed {squad_status} for {merchant_ref}")
+                    if invoice:
+                        # Delegate to the new function!
+                        process_invoice_payment_status(
+                            invoice=invoice,
+                            squad_status=squad_status,
+                            amount_received=amount_received,
+                            webhook_payload=payload
+                        )
+                        return HttpResponse(status=200) # 👈 FIX 1: Added closing parenthesis
+                    
+                    print(f"⚠️ Invoice not found for merchant_ref {merchant_ref}")
                     return HttpResponse(status=200)
-                else:
+
+            # =====================================================================
+            # 👇 ROUTE 2: ORDER (Starts with FORK)
+            # =====================================================================
+            elif merchant_ref.startswith('FORK'):
+                with transaction.atomic():
+                    session = (
+                        CheckoutSession.objects
+                        .select_for_update(of=('self',)) # 👈 FIX 2: Added select_for_update
+                        .select_related('dine_session', 'restaurant')
+                        .filter(transaction_reference=merchant_ref)
+                        .first()
+                    )
+                    
+                    if session:
+                        process_squad_payment_status(
+                            session=session,
+                            squad_status=squad_status,
+                            amount_received=amount_received,
+                            webhook_payload=payload,
+                        )
+                        print(f"✅ Order Webhook processed {squad_status} for {merchant_ref}")
+                        return HttpResponse(status=200)
+                        
                     print(f"⚠️ Session not found for merchant_ref {merchant_ref}")
                     return HttpResponse(status=200)
+
+            # =====================================================================
+            # 👇 ROUTE 3: UNKNOWN PREFIX
+            # =====================================================================
+            else:
+                print(f"⚠️ Unknown merchant_ref prefix: {merchant_ref}")
+                return HttpResponse(status=200)
 
         # Any other status (PENDING, FAILED) — just acknowledge
         print(f"ℹ️ Unhandled status '{squad_status}' for {merchant_ref}")
@@ -342,7 +260,7 @@ def squad_webhook(request):
     except Exception as e:
         print(f"❌ Webhook error: {e}")
         return HttpResponse(status=500)
-
+    
 
 from django.http import StreamingHttpResponse
 
@@ -418,28 +336,16 @@ class RequeryInvoiceStatusAPIView(APIView):
                     )
                     
                     # Double-check idempotency inside the lock
-                    if latest_status == 'success' and locked_invoice.status != 'paid':
-                        
-                        # A. Mark invoice as paid
-                        locked_invoice.status = 'paid'
-                        locked_invoice.save(update_fields=['status'])
-                        
-                        # B. Unlock the restaurant
-                        restaurant = locked_invoice.restaurant
-                        restaurant.is_bot_active = True
-                        restaurant.is_whatsapp_active = True
-                        restaurant.save(update_fields=['is_bot_active', 'is_wa_active'])
-                        
-                        # C. Trigger Telegram Unlock Message (Optional, if you built this)
-                        # transaction.on_commit(lambda: push_unlock_message_to_telegram_stream(restaurant))
+                    if locked_invoice.status != 'paid':
+                        process_invoice_payment_status(locked_invoice, latest_status, amount_received, webhook_payload=rows)
 
                 # 4. Push to Redis so the frontend SSE picks it up instantly
                 redis_client.setex(
-                    f"payment_status:{transaction_ref}",
+                    f"payment_status:{invoice_id}",
                     600,
                     json.dumps({
                         "status": latest_status,
-                        "transaction_ref": transaction_ref,
+                        "transaction_ref": invoice_data.transaction_ref,
                         "message": "Invoice payment processed successfully."
                     })
                 )
@@ -508,53 +414,6 @@ class RequeryPaymentStatusAPIView(APIView):
             print(f"Re-query error: {e}")
             return Response({'error': 'Failed to re-query Squad'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        
-    
-    # def post(self, request):
-    #     checkout_session_id = request.data.get('session_id')
-    #     if not checkout_session_id:
-    #         return Response({'error': 'Missing session_id'}, status=status.HTTP_400_BAD_REQUEST)
-
-    #     # 1. Fetch WITHOUT locking (Fast)
-    #     session = CheckoutSession.objects.filter(session_id=checkout_session_id).only('pk', 'transaction_reference', 'payment_status').first()
-
-    #     if not session:
-    #         return Response({'error': 'Session not Found'}, status=status.HTTP_400_BAD_REQUEST)
-
-    #     if session.payment_status == 'paid':
-    #         return Response({'status': 'success', 'message': 'Already paid'}, status=status.HTTP_200_OK)
-
-    #     if not session.transaction_reference:
-    #         return Response({'status': 'pending', 'message': 'Transaction not found.'}, status=status.HTTP_200_OK)
-
-    #     # 2. Re-query Squad (NO LOCKS HELD - Safe!)
-    #     try:
-    #         latest_status, amount_received, rows = check_squad_transaction_status(session.transaction_reference)
-            
-    #         if latest_status in ['success', 'mismatch', 'expired']:
-                
-    #             # 3. NOW lock the row and update it
-    #             with transaction.atomic():
-    #                 locked_session = (
-    #                     CheckoutSession.objects
-    #                     .select_related('dine_session', 'restaurant')
-    #                     .select_for_update(of=('self',)) # 👈 Added of=('self',) for extra safety
-    #                     .get(pk=session.pk)
-    #                 )
-                    
-    #                 # Double-check idempotency inside the lock
-    #                 if locked_session.payment_status != 'paid':
-    #                     process_squad_payment_status(locked_session, latest_status, amount_received, webhook_payload=rows)
-                
-    #             return Response({'status': latest_status}, status=status.HTTP_200_OK)
-
-    #         return Response({'status': 'pending'}, status=status.HTTP_200_OK)
-
-    #     except Exception as e:
-    #         print(f"Re-query error: {e}")
-    #         return Response({'error': 'Failed to re-query Squad'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
 requery_payment_status_api_view = RequeryPaymentStatusAPIView.as_view()
 
 class CreatePaymentSessionAPIView(APIView):
@@ -578,8 +437,10 @@ class CreatePaymentSessionAPIView(APIView):
             if not session:
                 return Response({'error': 'Session not Found'}, status=status.HTTP_400_BAD_REQUEST)
 
+            # 2. If DB says paid, redirect immediately
             if session.payment_status == 'paid':
-                receipt_url = reverse('create-payment', kwargs={
+                url_name = "delivery-receipt" if session.service_mode == "delivery" else "create-payment"
+                receipt_url = reverse(url_name, kwargs={
                     'restaurant_id': session.restaurant.rid,
                     'platform': session.platform,
                     'session_id': session.session_id
@@ -594,7 +455,7 @@ class CreatePaymentSessionAPIView(APIView):
             if not session.is_active:
                 return Response({'error': 'This checkout session is closed.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            # 2. Calculate Totals
+            # 3. Calculate Totals
             total_price = session.session_batches.aggregate(total=Sum('total_price'))['total'] or 0
             amounts = calculate_payment_amounts(total_price, service_mode, session.restaurant)
             
@@ -606,13 +467,58 @@ class CreatePaymentSessionAPIView(APIView):
             
             SQUAD_DURATION = 300      # 5 minutes
             REDIS_TTL = 240           # 4 minutes (60s buffer)
-
+            
             redis_key = f"active_squad_account:{checkout_session_id}"
+
+            # =====================================================================
+            # 👇 FIX: CHECK SQUAD FIRST (If a transaction ref exists)
+            # =====================================================================
+            if session.transaction_reference:
+                print(f"🔍 Checking Squad for existing reference: {session.transaction_reference}")
+                squad_status, amount_received, rows = check_squad_transaction_status(session.transaction_reference)
+                
+                if squad_status == 'success':
+                    print("✅ Found successful payment on Squad! Updating DB...")
+                                        
+                    with transaction.atomic():
+                        locked_session = (
+                            CheckoutSession.objects
+                            .select_related('dine_session', 'restaurant')
+                            .select_for_update(of=('self',))
+                            .get(pk=session.pk)
+                        )
+                        
+                        if locked_session.payment_status != 'paid':
+                            process_squad_payment_status(locked_session, 'success', amount_received, webhook_payload=rows)
+
+                    session.refresh_from_db() 
+
+                    url_name = "delivery-receipt" if session.service_mode == "delivery" else "create-payment"
+                    receipt_url = reverse(url_name, kwargs={
+                        'restaurant_id': session.restaurant.rid,
+                        'platform': session.platform,
+                        'session_id': session.session_id
+                    })
+
+                    return Response({
+                        'success': True, 
+                        'redirect_to_receipt': True,
+                        'receipt_url': receipt_url,
+                    }, status=status.HTTP_200_OK)
+                    
+                elif squad_status in ['expired', 'mismatch']:
+                    print(f"🗑️ Squad says previous ref is {squad_status}. Generating new one.")
+                    # Clear old Redis cache so we generate a new VA
+                    redis_client.delete(redis_key)
+                    
+                elif squad_status == 'pending':
+                    print("⏳ Squad says previous ref is pending. Checking Redis for active VA.")
+
+            # =====================================================================
+            # 👇 OPTIMIZATION 1: CHECK REDIS (If Squad says pending or no ref exists)
+            # =====================================================================
             cached_data = redis_client.get(redis_key)
 
-            # =====================================================================
-            # 👇 OPTIMIZATION 1: CHECK REDIS FIRST (INSTANT RESPONSE)
-            # =====================================================================
             if cached_data:
                 cached_account = json.loads(cached_data.decode())
                 created_at = cached_account.get('created_at')
@@ -642,60 +548,24 @@ class CreatePaymentSessionAPIView(APIView):
                     return Response(cached_account, status=status.HTTP_200_OK)
 
             # =====================================================================
-            # 👇 OPTIMIZATION 2: ONLY CHECK SQUAD IF REDIS IS EMPTY
-            # =====================================================================
-            if session.transaction_reference:
-                print(f"🔍 No active cache. Checking Squad for existing reference: {session.transaction_reference}")
-                squad_status, amount_received, rows = check_squad_transaction_status(session.transaction_reference)
-                
-                if squad_status == 'success':
-                    print("✅ Found successful payment on Squad! Updating DB...")
-                                        
-                    with transaction.atomic():
-                        locked_session = (
-                            CheckoutSession.objects
-                            .select_related('dine_session', 'restaurant')
-                            .select_for_update(of=('self',))
-                            .get(pk=session.pk)
-                        )
-                        
-                        if locked_session.payment_status != 'paid':
-                            process_squad_payment_status(locked_session, 'success', amount_received, webhook_payload=rows)
-
-                    session.refresh_from_db() 
-                    
-                    receipt_url = reverse('create-payment', kwargs={
-                        'restaurant_id': session.restaurant.rid,
-                        'platform': session.platform,
-                        'session_id': session.session_id
-                    })
-                    return Response({
-                        'success': True, 
-                        'redirect_to_receipt': True,
-                        'receipt_url': receipt_url,
-                    }, status=status.HTTP_200_OK)
-                    
-                elif squad_status in ['expired', 'mismatch']:
-                    print(f"🗑️ Squad says previous ref is {squad_status}. Generating new one.")
-                    
-                elif squad_status == 'pending':
-                    print("⏳ Squad says previous ref is pending.")
-
-            # =====================================================================
             # 👇 OPTIMIZATION 3: GENERATE NEW VA
             # =====================================================================
             # Clear any old error status
             redis_client.delete(f"payment_status:{checkout_session_id}")
             
-            session.vat_amount = amounts['vat']
-            session.expected_amount = final_amount
-            session.bank_fee = bank_fee
-            session.transaction_type = 'transfer'
+            with transaction.atomic():
+                session.vat_amount = amounts['vat']
+                session.expected_amount = final_amount
+                session.bank_fee = bank_fee
+                session.transaction_type = 'transfer'
+                
+                session.save(update_fields=[
+                    'vat_amount', 'expected_amount',
+                    'bank_fee', 'transaction_type'
+                ])
             
-            # Save the session with a unique reference
-            session = save_session_with_unique_reference(session)
-            session.save()
-            
+            session = save_unique_reference(session=session)
+
             squad_url = "https://sandbox-api-d.squadco.com/virtual-account/initiate-dynamic-virtual-account"
             headers = {
                 "Authorization": f"Bearer {settings.SQUAD_SECRET_KEY}",
@@ -716,7 +586,16 @@ class CreatePaymentSessionAPIView(APIView):
                 return Response({'error': 'Failed to generate Virtual Account'}, status=status.HTTP_400_BAD_REQUEST)
             
             virtual_account = squad_data.get('data', {})
-            
+            session.squad_data = virtual_account
+            session.save(update_fields=['squad_data'])
+
+            url_name = "delivery-receipt" if session.service_mode == "delivery" else "create-payment"
+            receipt_url = reverse(url_name, kwargs={
+                'restaurant_id': session.restaurant.rid,
+                'platform': session.platform,
+                'session_id': session.session_id
+            })
+
             response_data = {
                 'success': True,
                 'transaction_reference': session.transaction_reference,
@@ -726,6 +605,7 @@ class CreatePaymentSessionAPIView(APIView):
                 'account_name': virtual_account.get('account_name', 'FORK & CO.'),
                 'expires_in_seconds': SQUAD_DURATION, 
                 'created_at': time.time(),
+                "receipt_url": receipt_url,
                 'expected_raw_total': float(total_price),
             }
             
@@ -739,84 +619,129 @@ class CreatePaymentSessionAPIView(APIView):
 create_payment_session = CreatePaymentSessionAPIView.as_view()
 
 
-
-from .models import AuditInvoice, Restaurant
-
-def pay_invoice_view(request, restaurant_id, invoice_id):
-
-    # 1. Fetch the restaurant and invoice
-    restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
-    invoice = get_object_or_404(AuditInvoice, invoice_id=invoice_id, restaurant=restaurant)
-
-    # 2. If already paid, show a success page
-    if invoice.status == 'paid':
-        return render(request, 'invoice_already_paid.html', {
-            'restaurant': restaurant,
-            'invoice': invoice
-        })
-
-    # 3. Format amount for display
-    amount_formatted = f"{invoice.total_amount_due:,.2f}"
-    
-    context = {
-        'restaurant': restaurant,
-        'invoice': invoice,
-        'amount_formatted': amount_formatted,
-        'month_name': invoice.month.strftime("%B %Y"),
-    }
-    
-    return render(request, 'pay_invoice.html', context)
-
-
-
-redis_client = redis.Redis.from_url(settings.REDIS_URL)
-import uuid
-
 class CreateInvoicePaymentSessionAPIView(APIView):
-    
+
     def post(self, request):
         try:
             invoice_id = request.data.get('invoice_id')
-            restaurant_id = request.data.get('restaurant_id')
+            
+            if not invoice_id:
+                return Response({'error': 'Missing invoice_id'}, status=status.HTTP_400_BAD_REQUEST)
 
-            if not invoice_id or not restaurant_id:
-                return Response({'error': 'Missing parameters'}, status=status.HTTP_400_BAD_REQUEST)
-
-            restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
-            invoice = get_object_or_404(AuditInvoice, id=invoice_id, restaurant=restaurant)
+            invoice = AuditInvoice.objects.select_related('restaurant').filter(invoice_id=invoice_id).first()
+            if not invoice:
+                return Response({'error': 'Invoice not found'}, status=status.HTTP_404_NOT_FOUND)
 
             if invoice.status == 'paid':
-                return Response({'error': 'Invoice is already paid'}, status=status.HTTP_400_BAD_REQUEST)
+                receipt_url = reverse('create-invoice-payment', kwargs={
+                    'restaurant_id': invoice.restaurant.rid,
+                    'invoice_id': invoice.invoice_id
+                })
+                return Response({
+                    'success': True,
+                    'redirect_to_receipt': True,
+                    'receipt_url': receipt_url,
+                    'message': 'This invoice is already paid.'
+                }, status=status.HTTP_200_OK)
 
+            SQUAD_DURATION = 300      # 5 minutes
+            REDIS_TTL = 240           # 4 minutes
             final_amount = invoice.total_amount_due
+            redis_key = f"active_squad_account:{invoice.invoice_id}"
+
+            # =====================================================================
+            # 👇 STEP 1: CHECK SQUAD FIRST (If a transaction ref exists)
+            # =====================================================================
+            if invoice.transaction_ref:
+                print(f"🔍 Checking Squad for existing invoice ref: {invoice.transaction_ref}")
+                squad_status, amount_received, rows = check_squad_transaction_status(invoice.transaction_ref)
+                
+                if squad_status == 'success':
+                    print("✅ Found successful invoice payment on Squad! Updating DB...")
+                                        
+                    with transaction.atomic():
+                        locked_invoice = (
+                            AuditInvoice.objects
+                            .select_for_update(of=('self',))
+                            .select_related('restaurant')
+                            .get(pk=invoice.pk)
+                        )
+                        
+                        if locked_invoice.status != 'paid':
+                            process_invoice_payment_status(locked_invoice, squad_status, amount_received, webhook_payload=rows)
+
+                    invoice.refresh_from_db() 
+
+                    receipt_url = reverse('create-invoice-payment', kwargs={
+                        'restaurant_id': invoice.restaurant.rid,
+                        'invoice_id': invoice.invoice_id
+                    })
+                    return Response({
+                        'success': True,
+                        'redirect_to_receipt': True,
+                        'receipt_url': receipt_url,
+                        'message': 'This invoice is already paid.'
+                    }, status=status.HTTP_200_OK)
+                    
+                elif squad_status in ['expired', 'mismatch']:
+                    print(f"🗑️ Squad says previous invoice ref is {squad_status}. Generating new one.")
+                    # 👇 Clear the Redis cache so we don't reuse a dead VA
+                    redis_client.delete(redis_key)
+                    
+                elif squad_status == 'pending':
+                    print("⏳ Squad says previous invoice ref is pending. Checking Redis.")
+
+            # =====================================================================
+            # 👇 STEP 2: CHECK REDIS (If Squad says pending or no ref exists)
+            # =====================================================================
+            cached_data = redis_client.get(redis_key)
+
+            if cached_data:
+                cached_account = json.loads(cached_data.decode())
+                created_at = cached_account.get('created_at')
+                
+                if created_at:
+                    elapsed_seconds = time.time() - created_at
+                    remaining_seconds = int(SQUAD_DURATION - elapsed_seconds)
+                    
+                    if remaining_seconds > 0:
+                        print(f"🔁 Reusing existing Invoice VA. {remaining_seconds}s left.")
+                        cached_account['expires_in_seconds'] = remaining_seconds
+                        return Response(cached_account, status=status.HTTP_200_OK)
+                    else:
+                        print("🗑️ Cached Invoice VA expired. Deleting.")
+                        redis_client.delete(redis_key)
+
+            # =====================================================================
+            # 👇 STEP 3: GENERATE NEW VA
+            # =====================================================================
+            print("Generating a brand new Virtual Account for invoice...")
             
-            # Generate a unique reference for Squad
-            transaction_ref = f"{invoice_id}-{uuid.uuid4().hex[:8].upper()}"
+            # Clear any old error status
+            redis_client.delete(f"payment_status:{invoice.invoice_id}")
             
-            SQUAD_DURATION = 300 # 5 minutes
-            REDIS_TTL = 240
-            
-            # Create a cache key specific to this invoice attempt
-            redis_key = f"invoice_squad_account:{invoice_id}:{transaction_ref}"
-            
-            # 1. Call Squad API
+            # Generate unique transaction ref (e.g., INV_ABC123-XYZ)
+            invoice = save_unique_reference(invoice=invoice)
+
+            member = RestaurantMembership.objects.filter(
+                restaurant=invoice.restaurant,
+                role='owner'
+            ).select_related('user').first()
+
+            user = member.user if member else None
+            email = user.email if user and user.email else 'owner@example.com'
+
             squad_url = "https://sandbox-api-d.squadco.com/virtual-account/initiate-dynamic-virtual-account"
             headers = {
                 "Authorization": f"Bearer {settings.SQUAD_SECRET_KEY}",
                 "Content-Type": "application/json"
             }
-
-            member = RestaurantMembership.objects.filter(
-                restaurant=restaurant,
-                role='owner'
-            ).select_related('user')
-            user = member.user
-
+            
             payload = {
                 "amount": int(final_amount * 100),
-                "transaction_ref": transaction_ref,
+                "transaction_ref": invoice.transaction_ref,
                 "duration": SQUAD_DURATION,
-                "email": user.email # You can fetch the owner's email from Restaurant model
+                "email": email
             }
             
             squad_response = requests.post(squad_url, json=payload, headers=headers, timeout=15)
@@ -827,32 +752,84 @@ class CreateInvoicePaymentSessionAPIView(APIView):
             
             virtual_account = squad_data.get('data', {})
             
-            # 2. Cache in Redis so the webhook can find it later
-            # The webhook should check if the ref starts with "INV-" and match it to the invoice
+            invoice.squad_data = virtual_account
+            invoice.save(update_fields=['squad_data'])
+
+            receipt_url = reverse('create-invoice-payment', kwargs={
+                'restaurant_id': invoice.restaurant.rid,
+                'invoice_id': invoice.invoice_id
+            })
+
             response_data = {
                 'success': True,
-                'payment_session_id': transaction_ref, # We use the transaction_ref as the SSE ID
+                'transaction_reference': invoice.transaction_ref,
                 'final_amount': float(final_amount),
                 'bank_name': virtual_account.get('bank', 'GTBank'),
                 'account_number': virtual_account.get('account_number'),
-                'account_name': virtual_account.get('account_name', restaurant.name),
-                'expires_in_seconds': SQUAD_DURATION,
+                'account_name': virtual_account.get('account_name', invoice.restaurant.name),
+                'expires_in_seconds': SQUAD_DURATION, 
+                'receipt_url': receipt_url,
+                'created_at': time.time(),
             }
             
-            # Store the link between the transaction_ref and the invoice_id
-            redis_client.setex(f"invoice_ref:{transaction_ref}", 3600, str(invoice_id))
-            
+            # Cache in Redis
+            redis_client.setex(redis_key, REDIS_TTL, json.dumps(response_data))
             return Response(response_data, status=status.HTTP_200_OK)
-
+            
         except Exception as e:
-            print(f"Invoice Session Error: {e}")
+            print(f"Invoice Payment Session Error: {e}")
             return Response({'error': "Internal server error"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
 
 create_invoice_payment_api_view = CreateInvoicePaymentSessionAPIView.as_view()
 
 
+
+def pay_invoice_view(request, restaurant_id, invoice_id):
+    
+    # 1. Fetch the restaurant and invoice
+    restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
+    invoice = get_object_or_404(AuditInvoice, invoice_id=invoice_id, restaurant=restaurant)
+
+    # 2. If already paid, show the success receipt
+    if invoice.status == 'paid':
+        return render(request, 'invoice_receipt.html', {
+            'restaurant': restaurant,
+            'invoice': invoice
+        })
+
+    # 3. Render the payment page
+    context = {
+        'restaurant': restaurant,
+        'invoice': invoice,
+        'amount_formatted': f"{invoice.total_amount_due:,.2f}",
+        'month_name': invoice.month.strftime("%B %Y"),
+    }
+    
+    return render(request, 'pay_invoice.html', context)
+
+
+redis_client = redis.Redis.from_url(settings.REDIS_URL)
+
+
+
+def delivery_receipt_view(request, restaurant_id, platform, session_id):
+    session = get_object_or_404(CheckoutSession, session_id=session_id)
+    batches = session.session_batches.all()
+    
+    # Recalculate amounts to display the exact breakdown
+    total_price = batches.aggregate(total=Sum('total_price'))['total'] or 0
+    amounts = calculate_payment_amounts(total_price, 'delivery', session.restaurant)
+
+    context = {
+        'session': session,
+        'batches': batches,
+        'paid_at': session.paid_at,
+        'amount_paid': amounts['transfer_total'], # The final amount the user paid
+        'total_price': amounts['total_price'],    # Subtotal
+        'delivery_fee': session.restaurant.delivery_fee, # Delivery Fee
+        'transfer_fee': amounts['transfer_fee'],  # The 0.25% bank fee
+    }
+    return render(request, 'restaurant/delivery_receipt.html', context)
 
 class HandlePaymentSelection(APIView):
 

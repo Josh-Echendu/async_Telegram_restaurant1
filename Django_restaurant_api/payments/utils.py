@@ -6,6 +6,8 @@ from orders.models import OrderBatch, CheckoutSession
 from django.db import transaction
 from decimal import Decimal, ROUND_DOWN
 from .models import LedgerEntry
+import requests
+import time
 
 
 redis_client = redis.Redis.from_url(settings.REDIS_URL)
@@ -39,6 +41,7 @@ def create_ledger_entry(session, payment_method):
 
 
 
+
 @transaction.atomic
 def process_squad_payment_status(session, squad_status, amount_received=None, webhook_payload=None):
     """
@@ -54,11 +57,10 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     if session.payment_status == 'paid':
         return True
 
-    if squad_status and  squad_status == 'expired':
+    if squad_status and squad_status == 'expired':
         latest_status, amount_received, rows = check_squad_transaction_status(session.transaction_reference)
-
         if latest_status == 'success':
-            squad_status = latest_status
+            squad_status = 'success'
             webhook_payload = rows
 
     if webhook_payload:
@@ -84,41 +86,50 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
         # Update all OrderBatches in this session
         OrderBatch.objects.filter(checkout_session=session).update(payment_status='paid')
 
-        # Expire the dine-in session
-        if session.dine_session:
+        # =====================================================================
+        # 👇 CREATE THE LEDGER ENTRY (Runs for ALL transfers)
+        # =====================================================================
+        create_ledger_entry(session, payment_method='transfer')
+
+        # =====================================================================
+        # 👇 DINE-IN SPECIFIC LOGIC (Table session, participants, Redis cleanup)
+        # =====================================================================
+        if session.service_mode == 'dine_in' and session.dine_session:
+            # 1. Expire the dine-in session
             session.dine_session.status = 'expired'
             session.dine_session.save(update_fields=['status'])
 
-        # =====================================================================
-        # 👇 HERE IS THE MAGIC: CREATE THE LEDGER ENTRY
-        # =====================================================================
-        # Since this is a webhook/requery, the payment method is definitely 'transfer'
-        create_ledger_entry(session, payment_method='transfer')
+            # 2. Fetch participants
+            participants = list(
+                session.dine_session.participants
+                .select_related('user')
+                .filter(status='accepted')
+            )
 
+            # 3. Define the cleanup function
+            def clear_user_session(session, participant):
+                redis_key = None
+                if participant.platform == 'telegram':
+                    redis_key = f"telegram_dine_user_session:{session.restaurant.rid}:{participant.user.telegram_id}"
+                elif participant.platform == 'whatsapp':
+                    redis_key = f"whatsapp_dine_user_session:{session.restaurant.rid}:{participant.user.whatsapp_id}"
 
-        # 1. Fetches participants and their users in ONE query
-        participants = list(
-            session.dine_session.participants
-            .select_related('user')
-            .filter(status='accepted')
-        )
+                if redis_key:
+                    redis_client.delete(redis_key)
 
-        # 2. Define your exact function
-        def clear_user_session(session, participant):
-            redis_key = None
-            if participant.platform == 'telegram':
-                redis_key = f"telegram_dine_user_session:{session.restaurant.rid}:{participant.user.telegram_id}"
-            elif participant.platform == 'whatsapp':
-                redis_key = f"whatsapp_dine_user_session:{session.restaurant.rid}:{participant.user.whatsapp_id}"
-
-            if redis_key:
-                redis_client.delete(redis_key)
+            # 4. Push to Redis ONLY after the transaction succeeds
+            if participants:
+                transaction.on_commit(lambda: [clear_user_session(session, p) for p in participants])
+        
+        elif session.service_mode == 'delivery':
+            order = session.orderbatch_set.first()
             
-        if session.service_mode == 'dine_in':
-            # 3. Wrap the list comprehension in transaction.on_commit
-            transaction.on_commit(lambda: [clear_user_session(session, p) for p in participants])
+            if order:
+                from orders.tasks import send_order_notifications
+                transaction.on_commit(lambda: send_order_notifications.delay(session.restaurant.rid, order.bid))
 
     elif squad_status in ['mismatch', 'expired']:
+        
         # Keep the session open but reset the in_progress flag so they can retry
         session.payment_in_progress = True
         session.save(update_fields=['payment_in_progress', 'webhook_payload'])
@@ -131,7 +142,6 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     }
     
     def push_to_redis():
-
         # 1. Push status for the SSE stream
         redis_client.setex(
             f"payment_status:{session.session_id}",
@@ -153,10 +163,81 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     return True
 
 
+def process_invoice_payment_status(invoice, squad_status, amount_received=None, webhook_payload=None):
+    """
+    Reusable function to handle Invoice payment updates.
+    Used by Webhook and Re-query APIs.
+    """
+    squad_status = squad_status.lower()
+
+    # 1. Idempotency check
+    if invoice.status == 'paid':
+        return True
+
+    # 2. Check if expired was actually a success FIRST
+    if squad_status == 'expired' and invoice.transaction_ref:
+
+        print(f"🔍 Checking Squad to ensure {invoice.transaction_ref} isn't actually a success...")
+        latest_status, actual_amount, rows = check_squad_transaction_status(invoice.transaction_ref)
+        
+        if latest_status == 'success':
+            squad_status = 'success'
+            amount_received = actual_amount
+            webhook_payload = rows
+
+    if webhook_payload:
+        invoice.webhook_payload = webhook_payload
+
+    # 3. Handle Database Updates
+    if squad_status == 'success':
+
+        # Mark as Paid
+        invoice.status = 'paid'
+        invoice.save(update_fields=['status', 'webhook_payload'])
+        
+        # Unlock the Restaurant
+        restaurant = invoice.restaurant
+        restaurant.is_bot_active = True
+        restaurant.is_whatsapp_active = True # 👈 Correct field name
+        restaurant.save(update_fields=['is_bot_active', 'is_whatsapp_active'])
+        
+        print(f"✅ Invoice {invoice.invoice_id} marked as PAID.")
+        
+        # Optional: Trigger Telegram Notification
+        # transaction.on_commit(lambda: push_unlock_message_to_telegram_stream(restaurant))
+
+    elif squad_status in ['mismatch', 'expired']:
+        # Keep status as pending/overdue, just save payload for debugging
+        invoice.save(update_fields=['webhook_payload'])
+        print(f"⚠️ Invoice {invoice.invoice_id} status is {squad_status}.")
+
+    # 4. ONLY ONE REDIS CALL TO PUSH TO SSE
+    messages = {
+        "success": "Invoice payment received successfully.",
+        "mismatch": "We received the wrong amount. A refund has been processed.",
+        "expired": "This account has expired. Any funds sent will be refunded."
+    }
+
+    def push_to_redis():
+        redis_client.setex(
+            f"payment_status:{invoice.invoice_id}",
+            600,
+            json.dumps({
+                "status": squad_status,
+                "invoice_id": invoice.invoice_id,
+                "message": messages.get(squad_status, f"Payment {squad_status}.")
+            })
+        )
+
+    # Run Redis push ONLY if the database commits successfully
+    transaction.on_commit(push_to_redis)
+    
+    return True
+
+
+
+
 import logging
-import time
-import requests
-from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +379,7 @@ def push_invoice_reminder_to_telegram_stream(invoice, message_type, reminder_day
         "month": invoice.month.strftime("%B %Y"),
         "amount_due": f"{invoice.total_amount_due:,.2f}",
         "due_date": invoice.due_date.strftime("%d %b %Y"),
+        "business_type": restaurant.business_type,
         "invoice_id": invoice.invoice_id
     }
 
@@ -307,3 +389,6 @@ def push_invoice_reminder_to_telegram_stream(invoice, message_type, reminder_day
         maxlen=2000 
     )
 
+
+# def push_unlock_message_to_telegram_stream():
+#     pass

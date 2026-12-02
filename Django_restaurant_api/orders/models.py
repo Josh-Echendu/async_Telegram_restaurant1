@@ -100,6 +100,9 @@ class Product(models.Model):
     date = models.DateTimeField(auto_now_add=True, db_index=True)
     weight = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.5'),
         help_text="Weight in kg (optional)")
+    
+    is_active = models.BooleanField(default=True) # 👈 ADD THIS
+
 
     # last_stock_updated_by = models.ForeignKey()
     # last_stock_update_time = models.DateTimeField()
@@ -222,6 +225,8 @@ class CheckoutSession(models.Model):
     paid_at = models.DateTimeField(null=True, blank=True)
     payment_status = models.CharField(max_length=20, choices=PAYMENT_STATUS_CHOICES, default='unpaid')
     webhook_payload = models.JSONField(null=True, blank=True)
+    squad_data = models.JSONField(null=True, blank=True)
+
 
     is_active = models.BooleanField(default=True)
     payment_in_progress = models.BooleanField(default=False)
@@ -322,7 +327,7 @@ class OrderBatch(models.Model):
 # Items that belong to an order batch
 class OrderBatchItem(models.Model):
     batch = models.ForeignKey(OrderBatch, on_delete=models.CASCADE, related_name='items', db_index=True)
-    product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True, db_index=True)
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, null=True, db_index=True)
     quantity = models.PositiveIntegerField(default=1)
     price = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
 

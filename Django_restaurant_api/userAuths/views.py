@@ -17,6 +17,7 @@ from django.shortcuts import redirect
 from django.http import HttpResponse
 from .models import AuthToken
 import secrets
+from django.contrib.auth.decorators import login_required
 from django.utils import timezone
 from datetime import timedelta
 import json
@@ -611,7 +612,7 @@ def telegram_callback(request):
             restaurant = Restaurant.objects.get(rid=restaurant_id)
             
             RestaurantMembership.objects.get_or_create(
-                customer_user=user,
+                user=user,
                 restaurant=restaurant,
                 defaults={'role': role, 'is_active': True}
             )
@@ -638,8 +639,8 @@ def manager_login_view(request):
 
 
 
-from django.contrib.auth.decorators import login_required
 
+from django.core.exceptions import ValidationError
 
 @login_required
 def create_restaurant_view(request):
@@ -651,32 +652,54 @@ def create_restaurant_view(request):
     if request.method == 'POST':
         restaurant_name = request.POST.get('restaurant_name')
         business_type = request.POST.get('business_type')
-        service_mode = request.POST.get('service_mode')
+        vendor_type = request.POST.get('vendor_type')
         image = request.FILES.get('image')
-
 
         if not restaurant_name:
             messages.error(request, "Restaurant name is required.")
+        elif business_type not in ['restaurant', 'vendor']:
+            messages.error(request, "Invalid business type selected.")
         else:
-            # 1. Create the Restaurant
-            restaurant = Restaurant.objects.create(
-                name=restaurant_name,
-                business_type=business_type,
-                service_mode=service_mode,
-                # image=image,
-                
-                # Add any other required fields here (like address, phone, etc.)
-            )
+            # ✅ Force the correct service_mode based on business type
+            service_mode = 'dine_in' if business_type == 'restaurant' else 'delivery'
 
-            # 2. Link the user as the Owner
-            RestaurantMembership.objects.create(
-                user=request.user,
-                restaurant=restaurant,
-                role='owner'
-            )
+            # ✅ Manual check for vendor_type
+            if business_type == 'vendor' and not vendor_type:
+                messages.error(request, "Please select a Vendor Type.")
+            else:
+                try:
+                    # 1. Create the Restaurant
+                    restaurant = Restaurant.objects.create(
+                        name=restaurant_name,
+                        business_type=business_type,
+                        service_mode=service_mode,
+                        vendor_type=vendor_type if business_type == 'vendor' else None,
+                    )
 
-            messages.success(request, f"Welcome! {restaurant_name} has been created.")
-            return redirect('useradmin:dashboard')
+                    # 2. Link the user as the Owner
+                    RestaurantMembership.objects.create(
+                        user=request.user,
+                        restaurant=restaurant,
+                        role='owner'
+                    )
+
+                    messages.success(request, f"Welcome! {restaurant_name} has been created.")
+                    return redirect('useradmin:dashboard')
+                    
+                except ValidationError as e:
+                    # ✅ CLEAN ERROR MESSAGE: Extract just the string value from the dict
+                    # e.message_dict looks like: {'vendor_type': ['Vendor must choose...']}
+                    if hasattr(e, 'message_dict'):
+                        # Grab the first error message from the first key
+                        error_msg = list(e.message_dict.values())[0][0]
+                    else:
+                        error_msg = e.messages[0]
+                    
+                    messages.error(request, error_msg)
+
+                except Exception as e:
+                    # Catch any other unexpected errors
+                    messages.error(request, f"An unexpected error occurred: {str(e)}")
 
     return render(request, 'userauths/create_restaurant.html')
 

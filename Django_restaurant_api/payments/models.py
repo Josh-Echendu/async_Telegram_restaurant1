@@ -104,6 +104,7 @@ from shortuuid.django_fields import ShortUUIDField
 
 
 class AuditInvoice(models.Model):
+
     STATUS_CHOICES = (
         ('pending', 'Pending Payment'),
         ('paid', 'Paid'),
@@ -111,7 +112,9 @@ class AuditInvoice(models.Model):
     )
 
     invoice_id = ShortUUIDField(unique=True, length=35, alphabet=ALPHABET, prefix='INV_')
-    transaction_ref = 
+    transaction_ref = models.CharField(max_length=100, unique=True, null=True, blank=True)
+    webhook_payload = models.JSONField(null=True, blank=True)
+    squad_data = models.JSONField(null=True, blank=True)
 
     restaurant = models.ForeignKey(
         'restaurants.Restaurant', 

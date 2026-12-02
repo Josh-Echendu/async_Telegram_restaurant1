@@ -2,7 +2,7 @@ from django.urls import path
 from .views import (change_order_status, categories, add_category, 
                     edit_category, delete_category, dashboard,
                     edit_product, products, add_product, delete_product,
-                    delivery_hours, update_delivery_hours, dine_in_orders, delivery_orders,
+                    delivery_hours, toggle_product_active, update_delivery_hours, dine_in_orders, delivery_orders,
                     dine_in_order_details, delivery_order_details, pos_config, shop_settings,
                     metaoauthhandshake_api_view, update_account_settings,
                     update_business_settings, update_operations_settings, update_bank_settings,
@@ -25,6 +25,7 @@ urlpatterns = [
 
     path("edit_product/<str:pid>/", edit_product, name="edit-products"),
     path("delete_product/<str:pid>/", delete_product, name="delete-products"),
+    path("toggle_product_active/<str:pid>/", toggle_product_active, name="toggle-product-active"),
 
     path("delivery-hours/", delivery_hours, name="delivery-hours"),
     path("delivery-hours/update/", update_delivery_hours, name="update-delivery-hours"),

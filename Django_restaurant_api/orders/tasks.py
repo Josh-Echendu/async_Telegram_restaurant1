@@ -82,13 +82,13 @@ def retry_unsent_orders_notifications():
     # 👇 OPTIMIZED: No model instantiation, fetches exactly 3 columns
     unsent_orders = OrderBatch.objects.filter(
         Q(notified_kitchen=False) | Q(notified_user=False)
-    ).values_list('restaurant__rid', 'bid', 'telegram_user__telegram_id')
+    ).values_list('restaurant__rid', 'bid')
 
     for rid, bid, telegram_id in unsent_orders:
         
         # Skip if there's no telegram ID (e.g., WhatsApp users where ID is on a different field)
         if telegram_id:
-            send_order_notifications.delay(rid, bid, telegram_id)
+            send_order_notifications.delay(rid, bid)
 
 
 
@@ -103,7 +103,7 @@ def retry_unsent_orders_notifications():
 # | `countdown=3`              | Wait 3 seconds between retries |
 
 @shared_task(bind=True)
-def send_order_notifications(self, rid, order_bid, telegram_id):
+def send_order_notifications(self, rid, order_bid):
     try:
         with transaction.atomic():
             
@@ -127,7 +127,7 @@ def send_order_notifications(self, rid, order_bid, telegram_id):
 
     # 2. THE NETWORK CALL: Outside the lock (Fast!)
     try:
-        _send_order_notifications(order_data, telegram_id)
+        _send_order_notifications(order_data)
     except Exception as exc:
         if self.request.retries < 5:
             logger.info(f"Retrying order {order_bid} ({self.request.retries + 1}/5)...")
@@ -137,7 +137,7 @@ def send_order_notifications(self, rid, order_bid, telegram_id):
 # -----------------------------------------
 # 4️⃣ Sync helper
 # -----------------------------------------
-def _send_order_notifications(order, telegram_id):
+def _send_order_notifications(order):
     TOKEN = order.restaurant.get_bot_token()
 
     # --- SECTION 1: KITCHEN ---
@@ -169,7 +169,7 @@ def _send_order_notifications(order, telegram_id):
         
         if user_lock_acquired:
             try:
-                send_user_message_for_celery(order, telegram_id, TOKEN)
+                send_user_message_for_celery(order, TOKEN)
                 order.notified_user = True
                 order.save(update_fields=["notified_user"])
             finally:
@@ -259,9 +259,10 @@ def send_to_kitchen_for_celery(order, TOKEN):
     )
 
 
-def send_user_message_for_celery(order, telegram_id, TOKEN):
+
+def send_user_message_for_celery(order, TOKEN):
     """
-    Send order confirmation to Telegram or WhatsApp.
+    Send order confirmation to Telegram or WhatsApp with shareable store links.
     """
     
     # 👇 OPTIMIZATION 1: Evaluate queryset once
@@ -278,12 +279,31 @@ def send_user_message_for_celery(order, telegram_id, TOKEN):
         # 👇 OPTIMIZATION 3: Consistent formatting (:,.2f)
         lines.append(f"{item.quantity}X - {item.product.title} - ₦{subtotal:,.2f}")
 
+    # 👇 Build shareable store links for both platforms
+    restaurant = order.restaurant
+    whatsapp_link = restaurant.get_whatsapp_deep_url_or_clean_phone() # Update method/field name if needed
+    telegram_link = restaurant.get_telegram_deep_url()
+
+    share_lines = []
+    if whatsapp_link:
+        share_lines.append(f"🟢 WhatsApp: {whatsapp_link}")
+    if telegram_link:
+        share_lines.append(f"🔵 Telegram: {telegram_link}")
+
+    share_section = ""
+    if share_lines:
+        share_section = (
+            "\n\n📲 *Order again or share our store with a friend:*\n"
+            + "\n".join(share_lines)
+        )
+
     summary = (
         "🧾 *Your New Order Summary*\n\n"
         + "\n".join(lines)
         + f"\n\n——————————\n*Total: ₦{total_price:,.2f}*\n\n"
-        + "🍽️ Order sent to the kitchen! 🎉🎉🎉\n\n"
-        + "What would you like to do next?"
+        + "🍽️ Order sent to the kitchen! 🎉🎉🎉"
+        + share_section
+        + "\n\nWhat would you like to do next?"
     )
 
     platform = (order.platform or "").lower()
@@ -294,12 +314,13 @@ def send_user_message_for_celery(order, telegram_id, TOKEN):
     if platform == "telegram":
         bot = Bot(token=TOKEN)
         bot.send_message(
-            chat_id=telegram_id,
+            chat_id=order.telegram_user.telegram_id,
             text=summary,
             reply_markup=None,
             parse_mode="Markdown",
+            disable_web_page_preview=True, # Keeps the receipt clean without giant link cards
         )
-        logger.info(f"Telegram notification sent to {telegram_id}")
+        logger.info(f"Telegram notification sent to {order.telegram_user.telegram_id}")
 
     # ==========================================================
     # WHATSAPP
@@ -313,16 +334,17 @@ def send_user_message_for_celery(order, telegram_id, TOKEN):
 
         try:
             wa = WhatsApp(
-                phone_id=order.restaurant.whatsapp_phone_number_id,
-                token=order.restaurant.whatsapp_access_token,
+                phone_id=restaurant.whatsapp_phone_number_id,
+                token=restaurant.whatsapp_access_token,
             )
 
-            buttons = keyboard_button(order.restaurant)
+            buttons = keyboard_button(restaurant)
 
             wa.send_message(
                 to=whatsapp_id,
                 text=summary,
-                buttons=buttons
+                buttons=buttons,
+                preview_url=False # Recommended False when sending 2 links so the chat stays tidy
             )
 
             logger.info(f"WhatsApp notification sent to {whatsapp_id}")
@@ -335,6 +357,7 @@ def send_user_message_for_celery(order, telegram_id, TOKEN):
     # ==========================================================
     else:
         logger.warning(f"Unsupported platform: {platform}")
+
 
 
 def keyboard_button(restaurant):
@@ -392,55 +415,6 @@ def keyboard_button(restaurant):
             Button(title="📞 Contact Staff", callback_data="contact_staff"),
         ]
     return buttons
-
-
-# ---------------------------
-# Worker task: handles sending receipt
-# ---------------------------
-@shared_task(bind=True, soft_time_limit=200, max_retries=3)
-def send_receipt_safe(self, session_id):
-    try:
-        session = CheckoutSession.objects.get(id=session_id)
-
-        # Idempotency: only send if not already sent
-        if session.notification_sent:
-            return
-
-        # Send receipt
-        send_receipt_to_user(session)
-
-        # Mark as sent
-        session.notification_sent = True
-        session.save(update_fields=["notification_sent"])
-    
-    except CheckoutSession.DoesNotExist:
-        return
-
-    except SoftTimeLimitExceeded:
-        logger.warning(f"Soft time limit exceeded for session {session_id}, retrying...")
-        raise self.retry(exc=SoftTimeLimitExceeded(), countdown=1)
-
-    except Exception as exc:
-        logger.error(f"Failed to send receipt for session {session_id}: {exc}")
-        if self.request.retries >= 3:
-            logger.error(f"Max retries reached for {session_id}")
-            return
-        raise self.retry(exc=exc, countdown=min(2 ** self.request.retries, 3600))
-
-
-def send_receipt_to_user(session):
-    photo_url = "/app/orders/photo_2026-01-09 14.59.50.jpeg"
-    token = session.restaurant.get_bot_token()
-    bot = Bot(token=token)
-
-    with open(photo_url, "rb") as photo:
-        input_file = InputFile(photo)
-
-        bot.send_photo(
-            chat_id=session.telegram_user.telegram_id,
-            caption="🎉 Your payment has been received! Thank you for choosing our service! 🍽️😊",
-            photo=input_file
-        )
 
 
 

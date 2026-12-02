@@ -154,7 +154,7 @@ def disburse_daily_transfers(self):
             logger.error(f"Unexpected error processing restaurant {restaurant_id}: {e}")
 
 
-            
+
 
 @shared_task(bind=True, max_retries=3)
 @transaction.atomic()
@@ -164,8 +164,6 @@ def generate_monthly_invoices(self):
     today = timezone.now().date()
     first_day_this_month = today.replace(day=1)
     last_month_end = first_day_this_month - timedelta(days=1)
-    
-    # 👇 FIX 1: Fixed typo 'replcae' to 'replace'
     last_month_start = last_month_end.replace(day=1) 
 
     active_restaurants = (
@@ -177,40 +175,48 @@ def generate_monthly_invoices(self):
 
     for rid in active_restaurants:
         restaurant = Restaurant.objects.get(rid=rid)
+        business_type = (restaurant.business_type or "").lower()
 
-        # 1. Calculate Fees
-        transfer_fees = LedgerEntry.objects.filter(
-            restaurant=restaurant,
-            payment_method='transfer',
-            created_at__date__gte=last_month_start,
-            created_at__date__lte=last_month_end
-        ).aggregate(total=Sum('platform_fee'))['total'] or Decimal('0.00')
+        # 👇 NEW LOGIC: Handle Vendors vs Restaurants
+        if business_type == 'vendor':
 
-        # 👇 FIX 2: Changed 'pending_invoices' to 'pending_invoice' (matching your model)
-        cash_pos_fee = LedgerEntry.objects.filter(
-            restaurant=restaurant,
-            payment_method__in=['cash', 'pos'],
-            status='pending_invoice', 
-            created_at__date__gte=last_month_start,
-            created_at__date__lte=last_month_end
-        ).aggregate(total=Sum('platform_fee'))['total'] or Decimal('0.00')
+            # VENDORS: Flat ₦6,500 fee, no math, no cash/pos
+            amount_to_invoice = Decimal('6500.00')
+            cash_pos_fee = Decimal('0.00')
+            retainer_shortfall = Decimal('6500.00') # Storing the flat fee here
+            
+        else:
 
-        total_fees = transfer_fees + cash_pos_fee
+            # RESTAURANTS: The original retainer + cash/pos math
+            transfer_fees = LedgerEntry.objects.filter(
+                restaurant=restaurant,
+                payment_method='transfer',
+                created_at__date__gte=last_month_start,
+                created_at__date__lte=last_month_end
+            ).aggregate(total=Sum('platform_fee'))['total'] or Decimal('0.00')
 
-        # 2. Apply the ₦25,000 Minimum Retainer
-        MINIMUM_RETAINER = Decimal('25000.00')
-        retainer_shortfall = Decimal('0.00')
+            cash_pos_fee = LedgerEntry.objects.filter(
+                restaurant=restaurant,
+                payment_method__in=['cash', 'pos'],
+                status='pending_invoice', 
+                created_at__date__gte=last_month_start,
+                created_at__date__lte=last_month_end
+            ).aggregate(total=Sum('platform_fee'))['total'] or Decimal('0.00')
 
-        if total_fees < MINIMUM_RETAINER:
-            retainer_shortfall = MINIMUM_RETAINER - total_fees
+            total_fees = transfer_fees + cash_pos_fee
 
-        # They already paid the Transfer fees via deduction. We bill for Cash/POS + Retainer shortfall
-        amount_to_invoice = cash_pos_fee + retainer_shortfall
+            MINIMUM_RETAINER = Decimal('25000.00')
+            retainer_shortfall = Decimal('0.00')
 
-        if amount_to_invoice <= 0:
-            continue # They owe nothing
+            if total_fees < MINIMUM_RETAINER:
+                retainer_shortfall = MINIMUM_RETAINER - total_fees
 
-        # 3. Create the Invoice
+            amount_to_invoice = cash_pos_fee + retainer_shortfall
+
+            if amount_to_invoice <= 0:
+                continue # They owe nothing (Restaurants only)
+
+        # 3. Create the Invoice (Runs for both Vendors and Restaurants)
         AuditInvoice.objects.create(
             restaurant=restaurant,
             month=last_month_start,
@@ -220,7 +226,7 @@ def generate_monthly_invoices(self):
             due_date=today + timedelta(days=7)
         )
 
-        # 4. Mark the Cash/POS entries as invoiced
+        # 4. Mark the Cash/POS entries as invoiced (Will be 0 for vendors)
         LedgerEntry.objects.filter(
             restaurant=restaurant,
             payment_method__in=['cash', 'pos'],
@@ -229,52 +235,13 @@ def generate_monthly_invoices(self):
             created_at__date__lte=last_month_end
         ).update(status='invoiced')
 
-        logger.info(f"📄 Generated invoice for {restaurant.rid}: ₦{amount_to_invoice}")
+        logger.info(f"📄 Generated invoice for {restaurant.rid} ({business_type}): ₦{amount_to_invoice}")
 
 
 
-
-@shared_task(bind=True)
-def enforce_invoice_payments(self):
-    today = timezone.now().date()
-    
-    # Find all unpaid invoices that are past the due date
-    overdue_invoices = list(AuditInvoice.objects.filter(
-        status='pending',
-        due_date__lt=today
-    ))
-
-    with transaction.atomic():
-        for invoice in overdue_invoices:
-            invoice.status = 'overdue'
-            invoice.save(update_fields=['status'])
-            
-            # Lock the restaurant
-            restaurant = invoice.restaurant
-            restaurant.is_bot_active = False
-            restaurant.is_whatsapp_active = False
-            restaurant.save(update_fields=['is_bot_active', 'is_whatsapp_active'])
-            
-            logger.warning(f"🔒 Locked bot for {restaurant.rid} due to unpaid invoice {invoice.id}")
-        
-        # Optional: Send a WhatsApp/Telegram message to the owner
-
-
-
-import redis
-redis_client = redis.Redis.from_url(settings.REDIS_URL)
-
-
-
-import json
-import redis
-from django.conf import settings
-from django.utils import timezone
-from celery import shared_task
 import logging
 
 logger = logging.getLogger(__name__)
-redis_client = redis.Redis.from_url(settings.REDIS_URL)
 
 @shared_task(bind=True, max_retries=3)
 def send_invoice_reminders(self):
@@ -282,9 +249,9 @@ def send_invoice_reminders(self):
     
     today = timezone.now().date()
     
-    # Fetch ONLY pending invoices
+    # Fetch ONLY pending or overdue invoices
     pending_invoices = AuditInvoice.objects.filter(
-        status='pending'
+        status__in=['pending']
     ).select_related('restaurant')
 
     for invoice in pending_invoices:
@@ -309,10 +276,11 @@ def send_invoice_reminders(self):
         elif days_since_issue >= 2 and invoice.last_reminder_day < 2:
             reminder_day = 2
             message_type = "REMINDER"
-        elif days_since_issue >= 0 and invoice.last_reminder_day < 0:
+        elif days_since_issue >= 0 and invoice.last_reminder_day == 0:
             # Day 0 is tricky, we might already have sent it upon creation.
             # If you send it immediately upon creation, ignore Day 0.
-            pass
+            reminder_day = 0
+            message_type = "FRIENDLY_NOTICE"
 
         # 4. If a milestone is hit, push to Redis
         if reminder_day:
@@ -329,31 +297,84 @@ def send_invoice_reminders(self):
             logger.info(f"📨 Queued {message_type} for {invoice.restaurant.name}")
 
 
+@shared_task(bind=True, max_retries=3)
+def mark_invoices_overdue(self):
+    today = timezone.now().date()
+    
+    # Find pending invoices where the due date has strictly passed
+    overdue_invoices = AuditInvoice.objects.filter(
+        status='pending',
+        due_date__lt=today
+    )
+
+    if not overdue_invoices:
+        return
+
+    # Bulk update is much faster and safer
+    updated_count = overdue_invoices.update(status='overdue')
+    
+    if updated_count > 0:
+        logger.info(f"⚠️ Marked {updated_count} invoices as OVERDUE.")
 
 
 
+@shared_task(bind=True, max_retries=3)
+def enforce_invoice_payments(self):
+    today = timezone.now().date()
+    
+    # 1. Get distinct restaurant IDs that need locking
+    # Note: We add 'restaurant__is_bot_active=True' so we don't waste DB writes on already locked bots
+    restaurant_ids = list(
+        AuditInvoice.objects.filter(
+            status='overdue',
+            due_date__lt=today,
+            # restaurant__is_bot_active=True
+        ).values_list('restaurant_id', flat=True).distinct()
+    )
+
+    if not restaurant_ids:
+        return # Nothing to do
+
+    # 2. Bulk update the restaurants (Takes milliseconds)
+    with transaction.atomic():
+        updated_count = Restaurant.objects.filter(id__in=restaurant_ids).update(
+            is_bot_active=False,
+            is_whatsapp_active=False
+        )
+        
+    # 3. Log the result so you have a paper trail
+    logger.warning(
+        f"🔒 Locked {updated_count} bots due to unpaid invoices. "
+        f"Restaurant IDs: {restaurant_ids}"
+    )
 
 
-
-# from celery.schedules import crontab
 
 # app.conf.beat_schedule = {
 #     'disburse-daily-transfers': {
 #         'task': 'orders.tasks.disburse_daily_transfers',
-#         'schedule': crontab(hour=6, minute=0), # 6:00 AM Daily
+#         'schedule': crontab(hour=6, minute=0), # 6 AM Daily
 #     },
+
 #     'generate-monthly-invoices': {
 #         'task': 'orders.tasks.generate_monthly_invoices',
 #         'schedule': crontab(hour=7, minute=0, day_of_month=1), # 7:00 AM on the 1st
 #     },
+
+#     'send-invoice-reminders': {
+#         'task': 'orders.tasks.send_invoice_reminders',
+#         'schedule': crontab(hour=8, minute=0), # 8 AM Daily
+#     },
+
+#     'mark-invoices-overdue': {
+#         'task': 'orders.tasks.mark_invoices_overdue',
+#         'schedule': crontab(hour=9, minute=0), # 9 AM Daily
+#     },
+
 #     'enforce-invoice-payments': {
 #         'task': 'orders.tasks.enforce_invoice_payments',
-#         'schedule': crontab(hour=8, minute=0), # 8:00 AM Daily
+#         'schedule': crontab(hour=10, minute=0), # 10 AM Daily
 #     },
-#   'send-invoice-reminders': {
-#     'task': 'orders.tasks.send_invoice_reminders',
-#     'schedule': crontab(hour=9, minute=0), # Runs at 9:00 AM Daily
-# },
 # }
 
 

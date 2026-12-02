@@ -9,10 +9,7 @@ class RestaurantDeliveryOpeningHoursAdmin(admin.ModelAdmin):
     list_display = ['restaurant', 'day_of_week', 'open_time', 'close_time', 'is_closed']
 
 class RestaurantMembershipAdmin(admin.ModelAdmin):
-    list_display = ['restaurant', 'user', 'is_active', 'date_joined']
-
-class DineInOTPSessionAdmin(admin.ModelAdmin):
-    list_display = ['restaurant', 'user__username', 'status', '', 'table_number', 'waiter_username']
+    list_display = ['restaurant', 'user', 'is_active', 'role', 'date_joined']
 
 
 class DineInOTPSessionAdmin(admin.ModelAdmin):

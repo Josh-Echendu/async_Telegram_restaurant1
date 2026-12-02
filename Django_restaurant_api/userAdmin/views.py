@@ -71,6 +71,10 @@ def get_admin_restaurant(request, restaurant_id=None):
 def invite_manager(request, restaurant_id=None):
     restaurant = get_admin_restaurant(request, restaurant_id)
 
+    if restaurant.service_mode != 'dine_in':
+        messages.error(request, "Only dine-in restaurants can invite managers.")
+        return redirect('useradmin:dashboard')
+
     # 1. Handle Generate Link (AJAX POST)
     if request.method == 'POST' and request.headers.get('x-requested-with') == 'XMLHttpRequest':
        
@@ -336,6 +340,7 @@ def edit_product(request, pid, restaurant_id=None):
         {
             "form": form,
             "product": product,
+            "restaurant": restaurant,
         }
     )
 
@@ -436,6 +441,24 @@ def delete_product(request, pid, restaurant_id=None):
     product = get_object_or_404(Product, pid=pid, restaurant=restaurant)
     product.delete()
     return redirect ("useradmin:dashboard-products")
+
+
+
+def toggle_product_active(request, pid, restaurant_id=None):
+    restaurant = get_admin_restaurant(request, restaurant_id)
+    if request.method == 'POST':
+        product = get_object_or_404(Product, pid=pid, restaurant=restaurant)
+        
+        # Flip the status
+        product.is_active = not product.is_active
+        product.save(update_fields=['is_active'])
+        
+        if product.is_active:
+            messages.success(request, f'"{product.title}" has been restored to the menu.')
+        else:
+            messages.warning(request, f'"{product.title}" has been archived and removed from the menu.')
+            
+    return redirect('useradmin:dashboard-products') # Redirect back to the list
 
 
 # @admin_required
@@ -944,42 +967,119 @@ def update_business_settings(request, restaurant_id=None):
     
     return JsonResponse({'success': True})
 
+# @admin_required
+# @owner_required
+# @require_POST
+# @transaction.atomic
+# def update_operations_settings(request, restaurant_id=None):
+#     restaurant = get_admin_restaurant(request, restaurant_id)
+#     business_type = (restaurant.business_type or "").lower()
+
+#     service_mode = request.POST.get('service_mode')
+#     delivery_fee = request.POST.get('delivery_fee')
+#     max_tables = int(request.POST.get('max_tables')) if request.POST.get('max_tables') else None
+#     vendor_type = request.POST.get('vendor_type')
+    
+#     if service_mode not in ['dine_in', 'delivery', 'both']:
+#         return JsonResponse({'error': 'Invalid service mode.'}, status=400)
+    
+#     # Vendor must have vendor_type
+#     if business_type == 'vendor' and not vendor_type:
+#         return JsonResponse({'error': 'Vendor type is required.'}, status=400)
+    
+#     # Only require delivery_fee if service_mode includes delivery
+#     if service_mode in ['delivery', 'both'] and not delivery_fee:
+#         return JsonResponse({'error': 'Delivery fee is required for delivery mode.'}, status=400)
+    
+#     # Only require max_tables if business is restaurant AND service includes dine_in
+#     if business_type == 'restaurant' and service_mode in ['dine_in', 'both'] and not max_tables:
+#         return JsonResponse({'error': 'Max tables is required for dine-in mode.'}, status=400)
+    
+#     restaurant.service_mode = service_mode
+#     restaurant.delivery_fee = delivery_fee
+#     restaurant.max_tables = max_tables
+#     restaurant.vendor_type = vendor_type
+#     restaurant.save()
+#     print("vendor_type: ", vendor_type)
+    
+#     return JsonResponse({'success': True})
+
+
+
 @admin_required
 @owner_required
 @require_POST
 @transaction.atomic
 def update_operations_settings(request, restaurant_id=None):
     restaurant = get_admin_restaurant(request, restaurant_id)
-    business_type = (restaurant.business_type or "").lower()
 
-    service_mode = request.POST.get('service_mode')
-    delivery_fee = request.POST.get('delivery_fee')
-    max_tables = int(request.POST.get('max_tables')) if request.POST.get('max_tables') else None
-    vendor_type = request.POST.get('vendor_type')
-    
-    if service_mode not in ['dine_in', 'delivery', 'both']:
-        return JsonResponse({'error': 'Invalid service mode.'}, status=400)
-    
-    # Vendor must have vendor_type
-    if business_type == 'vendor' and not vendor_type:
-        return JsonResponse({'error': 'Vendor type is required.'}, status=400)
-    
-    # Only require delivery_fee if service_mode includes delivery
-    if service_mode in ['delivery', 'both'] and not delivery_fee:
-        return JsonResponse({'error': 'Delivery fee is required for delivery mode.'}, status=400)
-    
-    # Only require max_tables if business is restaurant AND service includes dine_in
-    if business_type == 'restaurant' and service_mode in ['dine_in', 'both'] and not max_tables:
-        return JsonResponse({'error': 'Max tables is required for dine-in mode.'}, status=400)
-    
-    restaurant.service_mode = service_mode
-    restaurant.delivery_fee = delivery_fee
-    restaurant.max_tables = max_tables
-    restaurant.vendor_type = vendor_type
-    restaurant.save()
-    print("vendor_type: ", vendor_type)
-    
-    return JsonResponse({'success': True})
+    # ── Business type: only settable once, during onboarding ──
+    posted_business_type = (request.POST.get('business_type') or '').strip().lower()
+
+    if not restaurant.business_type:
+        # Onboarding: must choose a type, and it's locked from now on
+        if posted_business_type not in ('restaurant', 'vendor'):
+            return JsonResponse(
+                {'error': 'Please select a valid business type (Restaurant or Vendor).'},
+                status=400,
+            )
+        restaurant.business_type = posted_business_type
+    else:
+        # Already registered: reject any attempt to change it
+        if posted_business_type and posted_business_type != restaurant.business_type:
+            return JsonResponse(
+                {'error': 'Business type cannot be changed after registration.'},
+                status=400,
+            )
+        # If the client didn't send it, fall back to what's on the record
+        business_type = restaurant.business_type
+
+    business_type = restaurant.business_type  # single source of truth
+
+    # ── Read inputs ──
+    delivery_fee_raw = request.POST.get('delivery_fee')
+    max_tables_raw = request.POST.get('max_tables')
+    vendor_type = (request.POST.get('vendor_type') or '').strip() or None
+
+    # ── VENDOR: forced to delivery, needs vendor_type + delivery_fee ──
+    if business_type == 'vendor':
+        if not vendor_type or vendor_type not in ('cooked_food', 'goods'):
+            return JsonResponse({'error': 'Vendor type is required.'}, status=400)
+
+        try:
+            delivery_fee = float(delivery_fee_raw) if delivery_fee_raw not in (None, '', '0') else 0
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'Delivery fee must be a number.'}, status=400)
+
+        if delivery_fee <= 0:
+            return JsonResponse({'error': 'Delivery fee is required for vendors.'}, status=400)
+
+        restaurant.service_mode = 'delivery'
+        restaurant.vendor_type = vendor_type
+        restaurant.delivery_fee = delivery_fee
+        restaurant.max_tables = 0
+        restaurant.save()
+        return JsonResponse({'success': True})
+
+    # ── RESTAURANT: forced to dine_in, needs max_tables ──
+    if business_type == 'restaurant':
+        if not max_tables_raw:
+            return JsonResponse({'error': 'Max tables is required for dine-in restaurants.'}, status=400)
+        try:
+            max_tables = int(max_tables_raw)
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'Max tables must be a whole number.'}, status=400)
+
+        if max_tables < 1:
+            return JsonResponse({'error': 'Restaurant must have at least 1 table.'}, status=400)
+
+        restaurant.service_mode = 'dine_in'
+        restaurant.max_tables = max_tables
+        restaurant.delivery_fee = 0
+        restaurant.save()
+        return JsonResponse({'success': True})
+
+    return JsonResponse({'error': 'Unknown business type.'}, status=400)
  
 
 @admin_required

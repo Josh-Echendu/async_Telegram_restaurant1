@@ -171,7 +171,7 @@ class TelegramLimitOffsetPagination(LimitOffsetPagination):
 
 
 class CategoryProductsApiView(ListAPIView):
-    queryset = Product.objects.all()
+    queryset = Product.objects.filter(is_active=True)
     serializer_class = ProductSerializer
     permission_classes = [AllowAny]
             
@@ -213,7 +213,8 @@ class CategoryProductsApiView(ListAPIView):
 
         # ✅ Get all products with BOTH annotations
         all_products = Product.objects.filter(
-            restaurant=restaurant
+            restaurant=restaurant,
+            is_active=True
         ).select_related('category').order_by('-date').annotate(
             prep_time_minutes=F('category__prep_time_minutes'),
             prep_days=F('category__prep_day'),
@@ -241,170 +242,7 @@ class CategoryProductsApiView(ListAPIView):
         
     
 category_product_api_view = CategoryProductsApiView.as_view()
-    
 
-class AddToCartAPIView(APIView): 
-    permission_classes = [AllowAny]
-
-    @transaction.atomic
-    def post(self, request):
-        try:
-            print("requests: ", request)
-            product_id = int(request.data.get("id"))
-            telegram_id = int(request.data.get("telegram_id"))
-        except (TypeError, ValueError):
-
-            # ✅ Bad request if ID or quantity is invalid
-            return Response(
-                {"error": "Invalid product ID or quantity or telegram_id"}, 
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        try:
-            telegram_user = TelegramUser.objects.get(telegram_id=telegram_id)
-        except TelegramUser.DoesNotExist:
-            return Response(
-                {"detail": "Telegram user does not exist."},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        try:
-            # If exactly one row is found → returns it, If zero rows are found → raises Http404
-            product = get_object_or_404(Product.objects.only('id', 'title', 'price'), pk=product_id, in_stock=True) # if Product exists but out of stock, Raises 404
-        except Http404:
-            Cart.objects.filter(product_id=product_id, telegram_user=telegram_user).delete()
-            return Response(
-                {"error": "Product not found"}, 
-                status=status.HTTP_404_NOT_FOUND
-            )
-        
-        # try:
-        #     product = Product.objects.get(pk=product_id, in_stock=True)
-        # except Product.DoesNotExist:
-        #     Cart.objects.filter(product_id=product_id).delete()
-        #     return Response(
-        #         {"error": "Product no longer available and was removed from your cart."},
-        #         status=410  # Gone
-        #     )
-
-        
-        try:
-            # 🚀 Atomic insert or update
-            cart_item, created = Cart.objects.select_for_update().get_or_create( # Created: True if newly created, False if already existed
-                product=product,
-                telegram_user=telegram_user,
-                defaults={'quantity': int(1)}, # 👉 defaults only applies when creating, not when fetching.
-            )
-            if not created: # if cart already exist
-                
-                # ⚡ Atomic DB-level increment (no race condition)
-                Cart.objects.filter(pk=cart_item.pk, telegram_user=telegram_user).update(quantity=F("quantity") + int(1))# 🧠 What is F("quantity")?: "Use the current value of the quantity column."
-                cart_item.refresh_from_db(fields=['quantity']) # “Reload the latest quantity from the database into cart_item.quantity.”
-                print("already created")
-        
-        except Exception as e:
-            return Response(
-                {"error": str(e)},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        # ✅ Success → 201 CREATED if new, 200 OK if updated
-        return Response(
-            {
-                "product_name": cart_item.product.title,
-                "quantity": cart_item.quantity,
-                'price': product.price,
-                "total_price": cart_item.multiply_price(),
-                "message": "Added to cart successfully!"
-            },
-            status = status.HTTP_201_CREATED if created else status.HTTP_200_OK
-        )
-add_to_cart_view = AddToCartAPIView.as_view()
-
-# Cart.objects.select_related('product') → performs a SQL JOIN between Cart and Product.
-# .only("id", "quantity", "price", "product__title") → fetches only these columns from both tables
-
-# SELECT cart.id, cart.quantity, cart.price, product.title
-# FROM cart
-# JOIN product ON cart.product_id = product.id
-# WHERE cart.id = 1;
-
-class DecreaseCartAPIView(APIView):
-    permission_classes = [AllowAny]
-
-    def post(self, request):
-        try:
-            product_id = int(request.data.get("id"))
-            telegram_id = int(request.data.get('telegram_id'))
-
-        except (TypeError, ValueError):
-            return Response({"error": "Invalid product ID or telegram_id"}, status=status.HTTP_400_BAD_REQUEST)
-        
-        try:
-            telegram_user = TelegramUser.objects.get(telegram_id=telegram_id)
-        except TelegramUser.DoesNotExist:
-            return Response(
-                {"detail": "Telegram user does not exist."},
-                status=status.HTTP_404_NOT_FOUND
-            )
-        try:
-            # Fetches only needed columns → less memory usage
-            get_object_or_404(Product.objects.only('id', 'title', 'price'), pk=product_id, in_stock=True)
-        except Http404:
-            Cart.objects.filter(product_id=product_id, telegram_user=telegram_user).delete()
-            return Response(
-                {"error": "Product not found"}, 
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        # ⚡ Single fast query (JOIN product, fetch only needed fields)
-        try:
-            cart_item = get_object_or_404(
-                Cart.objects.select_related("product").only(
-                    "id", "quantity", "product__title", "product__price"
-                ),
-                telegram_user=telegram_user,
-                product_id=product_id,
-            )
-        except Http404:
-            return Response({"error": "Cart item not found"}, status=status.HTTP_200_OK)
-
-        # 🚀 Atomic DB-level decrement
-        updated = Cart.objects.filter(pk=cart_item.pk, quantity__gt=0, telegram_user=telegram_user).update(
-            quantity=F("quantity") - 1
-        )
-
-        if not updated:
-            return Response({"message": "Item already zero"}, status=status.HTTP_200_OK)
-
-        # 🔄 Reload only quantity column
-        cart_item.refresh_from_db(fields=["quantity"])
-
-        # 🧹 Delete if quantity reached zero
-        if cart_item.quantity == 0:
-            product_title = cart_item.product.title
-            product_price = cart_item.product.price
-            cart_item.delete()
-            return Response({
-                "product_name": product_title,
-                "quantity": 0,
-                "price": product_price,
-                "total_price": 0,
-                "message": "Item removed from cart",
-            },
-            status=status.HTTP_200_OK
-        )
-
-        return Response({
-            "product_name": cart_item.product.title,
-            "quantity": cart_item.quantity,
-            "price": cart_item.product.price,
-            "total_price": cart_item.multiply_price(),
-            "message": "Quantity decreased",
-
-        },
-        status=status.HTTP_200_OK
-    )
-remove_cart_view = DecreaseCartAPIView.as_view()
 
 class CartListApiView(ListAPIView):
     queryset = Cart.objects.all()
@@ -826,7 +664,7 @@ class OrderBatchListCreateAPIView(APIView):
 
         try:
             all_restaurant_products = restaurant.restaurant_products.filter(
-                pid__in=product_pids,
+                pid__in=product_pids, is_active=True
             ).select_for_update(nowait=True).only("price", "pid", "title", "in_stock")
 
             valid_products = [item for item in all_restaurant_products if item.in_stock]
@@ -932,7 +770,7 @@ class OrderBatchListCreateAPIView(APIView):
             if business_type == 'restaurant' and service_mode == 'dine_in':
                 
                 # Send notification
-                send_order_notifications.delay(restaurant.rid, order_batch.bid, order_batch.telegram_user.telegram_id)
+                send_order_notifications.delay(restaurant.rid, order_batch.bid)
                 
                 # Store session_id in Redis for PTB to retrieve
                 import redis

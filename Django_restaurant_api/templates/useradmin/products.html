@@ -21,18 +21,22 @@
 
     <!-- ==================== FILTER BAR ==================== -->
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
             <a href="?status=all{% if request.GET.page %}&page={{ request.GET.page }}{% endif %}" 
             class="text-xs sm:text-sm px-4 py-2 rounded-lg font-medium transition-colors {% if current_status == 'all' %}bg-indigo-600 text-white{% else %}bg-white border border-gray-200 text-gray-600 hover:bg-gray-50{% endif %}">
                 All
             </a>
-            <a href="?status=in_stock{% if request.GET.page %}&page={{ request.GET.page }}{% endif %}" 
-            class="text-xs sm:text-sm px-4 py-2 rounded-lg font-medium transition-colors {% if current_status == 'in_stock' %}bg-emerald-600 text-white{% else %}bg-white border border-gray-200 text-gray-600 hover:bg-gray-50{% endif %}">
-                In Stock
+            <a href="?status=active{% if request.GET.page %}&page={{ request.GET.page }}{% endif %}" 
+            class="text-xs sm:text-sm px-4 py-2 rounded-lg font-medium transition-colors {% if current_status == 'active' %}bg-emerald-600 text-white{% else %}bg-white border border-gray-200 text-gray-600 hover:bg-gray-50{% endif %}">
+                Active Menu
             </a>
             <a href="?status=out_of_stock{% if request.GET.page %}&page={{ request.GET.page }}{% endif %}" 
-            class="text-xs sm:text-sm px-4 py-2 rounded-lg font-medium transition-colors {% if current_status == 'out_of_stock' %}bg-red-600 text-white{% else %}bg-white border border-gray-200 text-gray-600 hover:bg-gray-50{% endif %}">
+            class="text-xs sm:text-sm px-4 py-2 rounded-lg font-medium transition-colors {% if current_status == 'out_of_stock' %}bg-amber-500 text-white{% else %}bg-white border border-gray-200 text-gray-600 hover:bg-gray-50{% endif %}">
                 Out of Stock
+            </a>
+            <a href="?status=archived{% if request.GET.page %}&page={{ request.GET.page }}{% endif %}" 
+            class="text-xs sm:text-sm px-4 py-2 rounded-lg font-medium transition-colors {% if current_status == 'archived' %}bg-gray-600 text-white{% else %}bg-white border border-gray-200 text-gray-600 hover:bg-gray-50{% endif %}">
+                Archived
             </a>
         </div>
         <div class="relative">
@@ -59,12 +63,12 @@
             </thead>
             <tbody class="divide-y divide-gray-50">
                 {% for p in products %}
-                <tr class="hover:bg-gray-50/50 transition-colors">
+                <tr class="hover:bg-gray-50/50 transition-colors {% if not p.is_active %}opacity-60 bg-gray-50{% endif %}">
                     <td class="px-6 py-4">
                         <div class="flex items-center gap-4">
                             <img src="{{ p.image.url }}" class="w-12 h-12 rounded-xl object-cover bg-gray-100" alt="{{ p.title }}" />
                             <div>
-                                <p class="text-sm font-semibold text-gray-900">{{ p.title }}</p>
+                                <p class="text-sm font-semibold text-gray-900 {% if not p.is_active %}line-through text-gray-500{% endif %}">{{ p.title }}</p>
                                 <p class="text-xs text-gray-400">{{ p.category.title|default:'Uncategorized' }}</p>
                             </div>
                         </div>
@@ -73,7 +77,9 @@
                         <span class="text-sm font-bold text-gray-900">₦{{ p.price|intcomma }}</span>
                     </td>
                     <td class="px-6 py-4">
-                        {% if p.in_stock %}
+                        {% if not p.is_active %}
+                            <span class="text-xs font-medium text-gray-600 bg-gray-200 px-2.5 py-1 rounded-full"><i class="fas fa-box-archive mr-1"></i> Archived</span>
+                        {% elif p.in_stock %}
                             <span class="text-xs font-medium text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full">In Stock</span>
                         {% else %}
                             <span class="text-xs font-medium text-red-700 bg-red-50 px-2.5 py-1 rounded-full">Out of Stock</span>
@@ -88,12 +94,21 @@
                                class="p-2 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors" title="Edit">
                                 <i class="fas fa-pen text-sm"></i>
                             </a>
-                            <form method="POST" action="{% url 'useradmin:delete-products' pid=p.pid %}" class="inline" onsubmit="return confirm('Delete this product?')">
+                            
+                            <!-- 👇 ARCHIVE / RESTORE BUTTON -->
+                            <form method="POST" action="{% url 'useradmin:toggle-product-active' pid=p.pid %}" class="inline">
                                 {% csrf_token %}
-                                <button type="submit" class="p-2 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors" title="Delete">
-                                    <i class="fas fa-trash text-sm"></i>
-                                </button>
+                                {% if p.is_active %}
+                                    <button type="submit" class="p-2 rounded-lg text-gray-400 hover:text-amber-600 hover:bg-amber-50 transition-colors" title="Archive Product">
+                                        <i class="fas fa-box-archive text-sm"></i>
+                                    </button>
+                                {% else %}
+                                    <button type="submit" class="p-2 rounded-lg text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 transition-colors" title="Restore Product">
+                                        <i class="fas fa-rotate-left text-sm"></i>
+                                    </button>
+                                {% endif %}
                             </form>
+                            
                         </div>
                     </td>
                 </tr>
@@ -119,14 +134,16 @@
     <!-- ==================== PRODUCTS CARDS (Mobile/Tablet) ==================== -->
     <div class="lg:hidden space-y-3">
         {% for p in products %}
-        <div class="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex items-center gap-4">
+        <div class="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex items-center gap-4 {% if not p.is_active %}opacity-60 bg-gray-50{% endif %}">
             <img src="{{ p.image.url }}" class="w-16 h-16 rounded-xl object-cover bg-gray-100 flex-shrink-0" alt="{{ p.title }}" />
             <div class="flex-1 min-w-0">
-                <p class="text-sm font-semibold text-gray-900 truncate">{{ p.title }}</p>
+                <p class="text-sm font-semibold text-gray-900 truncate {% if not p.is_active %}line-through text-gray-500{% endif %}">{{ p.title }}</p>
                 <p class="text-xs text-gray-400">{{ p.category.title|default:'Uncategorized' }}</p>
                 <div class="flex items-center gap-2 mt-1.5">
                     <span class="text-sm font-bold text-gray-900">₦{{ p.price|intcomma }}</span>
-                    {% if p.in_stock %}
+                    {% if not p.is_active %}
+                        <span class="text-[10px] font-medium text-gray-600 bg-gray-200 px-2 py-0.5 rounded-full"><i class="fas fa-box-archive mr-1"></i> Archived</span>
+                    {% elif p.in_stock %}
                         <span class="text-[10px] font-medium text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">In Stock</span>
                     {% else %}
                         <span class="text-[10px] font-medium text-red-700 bg-red-50 px-2 py-0.5 rounded-full">Out of Stock</span>
@@ -138,11 +155,19 @@
                    class="p-2 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors">
                     <i class="fas fa-pen text-sm"></i>
                 </a>
-                <form method="POST" action="{% url 'useradmin:delete-products' pid=p.pid %}" class="inline" onsubmit="return confirm('Delete this product?')">
+                
+                <!-- 👇 ARCHIVE / RESTORE BUTTON (MOBILE) -->
+                <form method="POST" action="{% url 'useradmin:toggle-product-active' pid=p.pid %}" class="inline">
                     {% csrf_token %}
-                    <button type="submit" class="p-2 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors">
-                        <i class="fas fa-trash text-sm"></i>
-                    </button>
+                    {% if p.is_active %}
+                        <button type="submit" class="p-2 rounded-lg text-gray-400 hover:text-amber-600 hover:bg-amber-50 transition-colors">
+                            <i class="fas fa-box-archive text-sm"></i>
+                        </button>
+                    {% else %}
+                        <button type="submit" class="p-2 rounded-lg text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 transition-colors">
+                            <i class="fas fa-rotate-left text-sm"></i>
+                        </button>
+                    {% endif %}
                 </form>
             </div>
         </div>

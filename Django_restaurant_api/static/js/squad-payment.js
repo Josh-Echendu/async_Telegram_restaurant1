@@ -145,7 +145,7 @@ document.addEventListener('alpine:init', () => {
                 this._startTimer();
                 
                 // Pass the transaction_ref to the SSE method
-                this.startPaymentSSE(this._transactionRef); 
+                this.startPaymentSSE(invoice_id); 
 
             } catch (error) {
                 this.isProcessing = false;
@@ -299,8 +299,9 @@ document.addEventListener('alpine:init', () => {
 
             // 👇 CHANGE: Route to the correct SSE stream based on payment type
             let url = `/payments/sse/status/${sessionId}/`;
+            
             if (this._paymentType === 'invoice') {
-                url = `/payments/sse/invoice-status/${this._transactionRef}/`;
+                url = `/payments/sse/invoice-status/${this._invoiceId}/`;
             }
             console.log('🔌 Opening Payment SSE...', url);
 

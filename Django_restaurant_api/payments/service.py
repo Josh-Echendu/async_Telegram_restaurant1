@@ -15,14 +15,24 @@ def get_vpay_public_key():
     return settings.VPAY_LIVE_PUBLIC_KEY
 
 
-def generate_transaction_reference(order_id):
+def generate_transaction_reference(id_val):
     """
     Generate a unique, idempotent transaction reference.
-    Format: FORK-{order_id}-{uuid4_hex[:8]}
-    This ensures uniqueness even if called multiple times for the same order.
+    Format: FORK-ses_...-uuid or INV_...-uuid
     """
+    if not id_val:
+        return None
+        
     unique_suffix = uuid.uuid4().hex[:12]
-    return f"FORK-{order_id}-{unique_suffix}"
+    clean_id = str(id_val).lower()
+
+    if clean_id.startswith('ses'):
+        return f"FORK-{clean_id}-{unique_suffix}"
+    elif clean_id.startswith('inv_'):
+        return f"{clean_id}-{unique_suffix}".upper()
+    else:
+        # Fallback just in case
+        return f"REF-{clean_id}-{unique_suffix}".upper()
 
 
 
@@ -37,7 +47,7 @@ def calculate_payment_amounts(subtotal, service_mode, restaurant):
 
     # 2. Grand Total (keep as exact Decimal)
     if service_mode == 'delivery':
-        grand_total = subtotal + vat + delivery_fee
+        grand_total = subtotal + delivery_fee
     else:
         grand_total = subtotal + vat
 
