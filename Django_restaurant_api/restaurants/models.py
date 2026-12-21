@@ -21,6 +21,8 @@ from datetime import time, timedelta
 import random
 from .tasks import get_coordinates_for_address
 import logging
+from django.db.models.signals import post_save
+from django.dispatch import receiver
 
 logger = logging.getLogger(__name__)
 
@@ -481,12 +483,13 @@ class RestaurantMembership(models.Model):
     customer_user = models.ForeignKey(TelegramUser, on_delete=models.CASCADE, related_name='customer_memberships', null=True, blank=True)
         
     restaurant = models.ForeignKey(Restaurant, on_delete=models.CASCADE, related_name='res_memberships') # Renamed from 'restaurants' to 'memberships' for clarity
-    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='owner')
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, blank=True, null=True)
 
     is_active = models.BooleanField(default=True)
     date_joined = models.DateTimeField(auto_now_add=True)
 
     class Meta:
+
         # ✅ PREVENTS DUPLICATES FOR STAFF
         constraints = [
             models.UniqueConstraint(
@@ -501,6 +504,9 @@ class RestaurantMembership(models.Model):
                 name='unique_customer_per_restaurant'
             )
         ]
+    
+    def __str__(self):
+        return f"{self.restaurant}"
 
     # ASK YOURSELF WHO OWNS WHO FIRST
 
@@ -562,6 +568,7 @@ PLATFORM_CHOICES = (
     ('telegram', 'Telegram App'),
 
 )
+
 class DineInOTPSession(models.Model):
     """
     Production-grade OTP session for restaurant dine-in verification
@@ -585,7 +592,9 @@ class DineInOTPSession(models.Model):
         help_text='session token for link sharing'
     )
     restaurant = models.ForeignKey('restaurants.Restaurant', on_delete=models.CASCADE, db_index=True)
-    user = models.ForeignKey('userAuths.TelegramUser', on_delete=models.CASCADE, db_index=True, null=True)    
+    user = models.ForeignKey('userAuths.TelegramUser', on_delete=models.CASCADE, db_index=True, null=True,
+        help_text="Waiter that creates the table_session on telegram"                         
+    )    
     
     platform = models.CharField(max_length=20, choices=PLATFORM_CHOICES, null=True, blank=True, 
         help_text='The Host platform app'
@@ -612,12 +621,12 @@ class DineInOTPSession(models.Model):
 
     # 👇 NEW: Cancellation Tracking For Manager/Owner
     cancelled_by = models.ForeignKey(
-        'RestaurantMembership', # Assuming it's in the same app, otherwise 'restaurants.RestaurantMembership'
+        settings.AUTH_USER_MODEL, 
         on_delete=models.PROTECT, 
         null=True, 
         blank=True,
         related_name='cancelled_sessions',
-        help_text="The owner or manager who cancelled this table session."
+        help_text="The AdminUser (Owner or Manager) who cancelled this table session."
     )
     cancellation_reason = models.TextField(null=True, blank=True, help_text="Mandatory reason for cancellation")
     cancelled_at = models.DateTimeField(null=True, blank=True, help_text="Exact time of cancellation")
@@ -714,7 +723,6 @@ class DineInOTPSession(models.Model):
         super().save(*args, **kwargs)
 
 
-
 class DineInSessionParticipant(models.Model):
     """
     Everyone who joins a table session after the host.
@@ -787,12 +795,12 @@ class AuditLog(models.Model):
     
     # 👇 THE FIX: Just link to the membership!
     performed_by = models.ForeignKey(
-        'restaurants.RestaurantMembership',
-        on_delete=models.PROTECT, # Prevents deleting the staff member to hide tracks
-        related_name='audit_logs',
+        settings.AUTH_USER_MODEL, 
+        on_delete=models.PROTECT, 
         null=True, 
         blank=True,
-        help_text="The staff membership (Owner, Manager, or Waiter) who performed the action."
+        related_name='audit_logs',
+        help_text="The AdminUser (Owner or Manager) who performed the action."
     )
     
     # What was the state of the world at that exact moment?
@@ -803,13 +811,17 @@ class AuditLog(models.Model):
     class Meta:
         ordering = ['-created_at']
         indexes = [
-            models.Index(fields=['session', 'action']),
+            models.Index(fields=['dine_session', 'action']),
             models.Index(fields=['performed_by', 'action']),
         ]
 
+
     def __str__(self):
-        name = self.performed_by.user.get_full_name() if self.performed_by.role == 'owner' else (self.performed_by.user.first_name or self.performed_by.user.username)
-        return f"{self.action} on {self.session.session_id} by {name}"
+        if self.performed_by:
+            name = self.performed_by.get_full_name() or self.performed_by.email
+        else:
+            name = "System"
+        return f"{self.action} by {name} on {self.dine_session.session_id}"
 
 
     

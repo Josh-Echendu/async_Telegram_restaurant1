@@ -82,7 +82,7 @@ class Payout(models.Model):
         help_text="The restaurant receiving this bank transfer."
     )
 
-    payout_pid = models.ShortUUIDField(length=35, unique=True, alphabet=ALPHABET, db_index=True, prefix='PAYOUT_',
+    payout_pid = ShortUUIDField(length=35, unique=True, alphabet=ALPHABET, db_index=True, prefix='PAYOUT_',
         help_text="A unique ID for this payout request."
     )
 

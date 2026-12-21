@@ -205,7 +205,7 @@ class CheckoutSession(models.Model):
     waiter_for_payment = models.BigIntegerField(null=True, blank=True, db_index=True)
 
     transaction_reference = models.CharField(max_length=100, unique=True, null=True, blank=True)
-    transaction_type = models.CharField(max_length=100, choices=TRANSACTION_TYPE, null=True)
+    transaction_type = models.CharField(max_length=100, choices=TRANSACTION_TYPE, null=True, blank=True)
     
     # What customer pays dine_in (subtotal + vat + bank_fee) or if delivery(subtotal + vat + delivery_fee + bank_fee)
     expected_amount = models.DecimalField(max_digits=20, decimal_places=2, default=Decimal('0.00'), null=True, blank=True)

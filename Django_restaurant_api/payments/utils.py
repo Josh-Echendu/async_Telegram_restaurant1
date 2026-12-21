@@ -81,8 +81,8 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     if webhook_payload:
         session.webhook_payload = webhook_payload
 
-    now = timezone.now()
     if squad_status == 'success':
+        now = timezone.now()
         session.payment_status = 'paid'
         session.payment_in_progress = False
         session.paid_at = now

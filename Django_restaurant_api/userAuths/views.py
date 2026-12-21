@@ -57,14 +57,17 @@ class TelegramUserCreateAPIView(APIView):
     @transaction.atomic
     def post(self, request):
         data = request.data
+        print("restaurant sent data:", data)
 
         try:
             restaurant = Restaurant.objects.get(rid=data.get('restaurant_id'))
+            print("restaurant: ", restaurant)
         except Restaurant.DoesNotExist:
             return Response(
                 {"error": f"Restaurant with id {data.get('restaurant_id')} not found."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
 
         telegram_id = data.get("telegram_id")
         defaults = {
@@ -73,9 +76,6 @@ class TelegramUserCreateAPIView(APIView):
         }
 
         try:
-            # Look for user with this telegram_id
-            # If found → update it
-            # If not found → create it
             user, created = TelegramUser.objects.update_or_create(
                 telegram_id=telegram_id,
                 defaults=defaults,

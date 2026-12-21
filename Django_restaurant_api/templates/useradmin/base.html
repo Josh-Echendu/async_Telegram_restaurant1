@@ -123,13 +123,6 @@
                     </a>
                     {% endif %}
 
-                    <!-- {% if restaurant.business_type == 'restaurant' and restaurant.service_mode == 'dine_in' or restaurant.service_mode == 'both' %}
-                    <a href="{% url 'useradmin:pos-config' %}" 
-                    class="flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-gray-700 hover:bg-gray-50 transition-colors {% if 'pos-config' in request.path %}nav-link-active{% endif %}">
-                        <i class="fas fa-credit-card w-5 text-center"></i>
-                        <span>POS Config</span>
-                    </a>
-                    {% endif %} -->
                 {% endif %}
             {% endif %}
 
@@ -160,7 +153,20 @@
                 </a>
                 {% endif %}
 
+            {% endif %}
 
+            {% if request.user.memberships.first.role == 'owner' or request.user.memberships.first.role == 'manager' %}
+                <a href="{% url 'useradmin:audit-dashboard' %}" 
+                class="flex items-center justify-between px-3 py-2.5 rounded-xl text-sm text-gray-700 hover:bg-gray-50 transition-colors {% if 'audit' in request.path %}nav-link-active{% endif %}">
+                    <div class="flex items-center gap-3">
+                        <i class="fas fa-shield-halved w-5 text-center"></i>
+                        <span>🕵️ Audit Dashboard</span>
+                    </div>
+                    <span class="flex h-2 w-2 relative">
+                        <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
+                        <span class="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
+                    </span>
+                </a>
             {% endif %}
 
             <a href="https://t.me/{{support}}" class="flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-gray-700 hover:bg-gray-50 transition-colors">

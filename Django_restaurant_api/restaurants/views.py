@@ -135,6 +135,27 @@ def get_restaurant_internal(request, platform, rid=None):
 
 
 
+
+from telegram import Bot, ChatMember
+from telegram.error import TelegramError
+
+def is_user_in_group(chat_id: int, user_id: int, bot_token: str) -> bool:
+    bot = Bot(token=bot_token)
+    try:
+        member = bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        print("member data: ", member)
+        return member.status in (
+                ChatMember.CREATOR,
+                ChatMember.ADMINISTRATOR,
+                ChatMember.MEMBER,
+            )
+    
+    except TelegramError:
+        return False
+    except Exception as e:
+        return False
+
+
 class GenerateOTPForTableAPIView(APIView):
     """
     Step 2: Waiter generates OTP for a table
@@ -153,6 +174,15 @@ class GenerateOTPForTableAPIView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
+
+        is_group_member = is_user_in_group(restaurant.kitchen_chat_id, waiter_telegram_id, restaurant.bot_token)
+        print("is_group_member: ", is_group_member)
+        
+        if not is_group_member:
+            return Response({
+                "success": False,
+                "error": "❌ Failed to generate OTP. Please try again.",
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         now = timezone.now()
 

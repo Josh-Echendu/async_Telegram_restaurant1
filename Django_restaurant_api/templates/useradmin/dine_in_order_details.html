@@ -335,7 +335,7 @@
                             <span class="text-[10px] font-medium text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full">Kitchen Notified</span>
                         {% endif %}
 
-                        <form method="POST" action="{% url 'useradmin:order-change-status' bid=batch.bid %}" class="flex items-center gap-1.5">
+                        <!-- <form method="POST" action="{% url 'useradmin:order-change-status' bid=batch.bid %}" class="flex items-center gap-1.5">
                             {% csrf_token %}
                             <select name="status" class="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-600 outline-none">
                                 <option value="pending" {% if batch.status == 'pending' %}selected{% endif %}>Pending</option>
@@ -345,7 +345,7 @@
                             <button type="submit" class="text-[10px] px-2.5 py-1.5 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 transition-colors">
                                 Update
                             </button>
-                        </form>
+                        </form> -->
                     </div>
                 </div>
 

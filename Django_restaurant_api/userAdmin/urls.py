@@ -3,11 +3,11 @@ from .views import (change_order_status, categories, add_category, disconnect_te
                     edit_category, delete_category, dashboard,
                     edit_product, products, add_product, delete_product,
                     delivery_hours, settings_telegram_callback, toggle_product_active, update_delivery_hours, dine_in_orders, delivery_orders,
-                    dine_in_order_details, delivery_order_details, pos_config, shop_settings,
+                    dine_in_order_details, delivery_order_details, shop_settings,
                     metaoauthhandshake_api_view, update_account_settings,
                     update_business_settings, update_operations_settings, update_bank_settings,
                     update_bot_settings, toggle_shop_status, invite_manager, remove_manager, verify_bank_account, verify_bot_token, 
-                    billing_settings_view, cancel_dine_in_session
+                    billing_settings_view, cancel_dine_in_session, audit_dashboard_view, notify_waiter_view
                     
 )
 
@@ -41,6 +41,8 @@ urlpatterns = [
     path('api/billing', billing_settings_view, name='billing'),
     path('remove-manager/<int:membership_id>/', remove_manager, name='remove-manager'),
 
+    path("audit/notify-waiter/", notify_waiter_view, name="notify-waiter"),
+
 
     # settings url
     path("shop-settings/", shop_settings, name="shop-settings"),
@@ -59,6 +61,7 @@ urlpatterns = [
 
 
     path('cancel-session/', cancel_dine_in_session, name='cancel-dine-in-session'),
+    path('audit/', audit_dashboard_view, name='audit-dashboard'),
 
 
     # meta callback

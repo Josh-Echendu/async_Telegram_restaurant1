@@ -8,7 +8,7 @@ from decimal import Decimal
 from django.conf import settings
 from orders.models import CheckoutSession, OrderBatch
 from rest_framework.views import APIView
-from restaurants.models import Restaurant, RestaurantMembership
+from restaurants.models import Restaurant, RestaurantMembership, AuditLog
 from rest_framework.response import Response  # ✅ CORRECT
 from rest_framework import status  # ✅ CORRECT
 from .models import AuditInvoice
@@ -846,6 +846,7 @@ class HandlePaymentSelection(APIView):
 handle_payment_selection_api_view = HandlePaymentSelection.as_view()
 
 
+
 class SavePosCashAPIView(APIView):
 
     @transaction.atomic
@@ -927,3 +928,265 @@ class SavePosCashAPIView(APIView):
             )
 
 save_pos_cash_api_view = SavePosCashAPIView.as_view()
+
+
+
+
+def verify_waiter_group_membership(chat_id, user_id, bot_token):
+    """
+    Verify a Telegram user is a member of the restaurant's waiter group.
+    Returns (is_member: bool, status: str | None, member: ChatMember | None).
+    """
+    try:
+        bot = Bot(token=bot_token)
+        member = bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        status = member.status
+        is_member = status in (
+            ChatMember.CREATOR,
+            ChatMember.ADMINISTRATOR,
+            ChatMember.MEMBER,
+        )
+        return is_member, status, member
+    except TelegramError as e:
+        logger.warning(f"Telegram error verifying waiter group membership: {e}")
+        return False, None, None
+    except Exception as e:
+        logger.exception(f"Unexpected error verifying waiter group membership: {e}")
+        return False, None, None
+
+
+
+class SavePosCashWaiterAPIView(APIView):
+    ACCEPTED_PAYMENT_METHODS = ('cash', 'pos')
+
+    def post(self, request, *args, **kwargs):
+        try:
+            # ─── 1. PARSE PAYLOAD ───
+            session_id = request.data.get('session_id')
+            payment_method = (request.data.get('payment_method') or '').lower()
+            raw_waiter_id = request.data.get('waiter_in_charge')
+            restaurant_id = request.data.get('restaurant_id')
+
+            # ─── 2. VALIDATE ───
+            if not session_id:
+                return Response({"error": "Missing session_id."}, status=400)
+
+            if payment_method not in self.ACCEPTED_PAYMENT_METHODS:
+                return Response(
+                    {"error": f"payment_method must be one of {self.ACCEPTED_PAYMENT_METHODS}."},
+                    status=400,
+                )
+
+            try:
+                waiter_telegram_id = int(raw_waiter_id)
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "waiter_in_charge must be a valid Telegram ID."},
+                    status=400,
+                )
+
+            if not restaurant_id:
+                return Response({"error": "Missing restaurant_id."}, status=400)
+
+            # ─── 3. LOOK UP RESTAURANT ───
+            restaurant = Restaurant.objects.filter(rid=restaurant_id).first()
+            if not restaurant:
+                return Response({"error": "Restaurant does not exist."}, status=404)
+
+            if not restaurant.kitchen_chat_id:
+                return Response(
+                    {"error": "Restaurant has no waiter group configured."},
+                    status=400,
+                )
+
+            bot_token = restaurant.get_bot_token()
+            if not bot_token:
+                return Response(
+                    {"error": "Restaurant bot token not configured."},
+                    status=400,
+                )
+
+            # ─── 4. VERIFY GROUP MEMBERSHIP (network — outside transaction) ───
+            is_member, member_status, member_data = verify_waiter_group_membership(
+                chat_id=restaurant.kitchen_chat_id,
+                user_id=waiter_telegram_id,
+                bot_token=bot_token,
+            )
+
+            if not is_member:
+                return Response({
+                    "success": False,
+                    "error": "Waiter is not a member of the official waiter group.",
+                }, status=403)
+
+            # ─── 5. TRANSACTION: LOCK, VERIFY OWNERSHIP, MARK PAID ───
+            with transaction.atomic():
+                try:
+                    checkout_session = (
+                        CheckoutSession.objects
+                        .select_for_update(of=('self',))
+                        .select_related('dine_session', 'dine_session__restaurant')
+                        .get(session_id=session_id, service_mode='dine_in')
+                    )
+                except CheckoutSession.DoesNotExist:
+                    return Response({"error": "Checkout session not found."}, status=404)
+
+                dine_session = checkout_session.dine_session
+                if not dine_session:
+                    return Response(
+                        {"error": "No dine-in session attached to this checkout."},
+                        status=400,
+                    )
+
+                # Waiter ownership — must run BEFORE idempotency so a wrong waiter
+                # never learns the payment status of someone else's table.
+                if not dine_session.waiter_telegram_id:
+                    return Response(
+                        {"error": "This session has no recorded waiter."},
+                        status=400,
+                    )
+
+                if waiter_telegram_id != dine_session.waiter_telegram_id:
+                    return Response({
+                        "error": "This table belongs to another waiter. Ask a manager to close it.",
+                    }, status=403)
+
+                # Idempotency — same waiter clicked twice
+                if checkout_session.payment_status == 'paid':
+                    return Response({
+                        "success": True,
+                        "already_paid": True,
+                        "message": "This session was already marked as paid.",
+                    }, status=200)
+
+                # State checks
+                if not checkout_session.is_active or not checkout_session.payment_in_progress:
+                    return Response(
+                        {"error": "This session is no longer awaiting payment."},
+                        status=400,
+                    )
+
+                if dine_session.status in ('cancelled', 'expired'):
+                    return Response(
+                        {"error": f"Cannot pay: session is already {dine_session.status}."},
+                        status=400,
+                    )
+
+                # Snapshot order batches BEFORE mutating
+                batches_snapshot = []
+                total_ordered_value = Decimal('0.00')
+
+                for batch in OrderBatch.objects.filter(checkout_session=checkout_session):
+                    batches_snapshot.append({
+                        "batch_id": batch.bid,
+                        "status": batch.status,
+                        "total_price": str(batch.total_price),
+                    })
+                    total_ordered_value += batch.total_price
+
+                # Mark paid
+                now = timezone.now()
+                checkout_session.transaction_type = payment_method
+                checkout_session.payment_status = 'paid'
+                checkout_session.amount_received = checkout_session.expected_amount
+                checkout_session.payment_in_progress = False
+                checkout_session.is_active = False
+                checkout_session.waiter_for_payment = waiter_telegram_id
+                checkout_session.paid_at = now
+                checkout_session.save(update_fields=[
+                    'transaction_type',
+                    'payment_status',
+                    'amount_received',
+                    'payment_in_progress',
+                    'is_active',
+                    'waiter_for_payment',
+                    'paid_at',
+                ])
+
+                OrderBatch.objects.filter(
+                    checkout_session=checkout_session
+                ).update(payment_status='paid')
+
+                dine_session.status = 'expired'
+                dine_session.closed_at = now
+                dine_session.save(update_fields=['status', 'closed_at'])
+
+                create_ledger_entry(checkout_session, payment_method)
+
+                member_dict = member_data.to_dict() if member_data else {}
+                member_user = member_dict.get('user') or {}
+
+                performed_by_username = (
+                    member_user.get('username')
+                    or dine_session.waiter_username
+                    or ""
+                )
+
+                performed_by_name = (
+                    member_user.get('first_name')
+                    or performed_by_username
+                    or "Unknown Waiter"
+                )
+
+                snapshot_data = {
+                    
+                    # Session snapshot
+                    "table_number": dine_session.table_number,
+                    "waiter_telegram_id": dine_session.waiter_telegram_id,
+                    "waiter_username": dine_session.waiter_username,
+                    "checkout_session_id": checkout_session.session_id,
+                    "total_orders_value": float(total_ordered_value),
+                    "order_batches": batches_snapshot,
+                    "payment_method": payment_method,
+
+                    # Performer snapshot
+                    "performed_by_type": "telegram_waiter",
+                    "performed_by_telegram_id": waiter_telegram_id,
+                    "performed_by_telegram_username": performed_by_username,
+                    "performed_by_name": performed_by_name,
+                    "performed_by_role": "waiter",
+                    "performed_by_role_display": "Waiter",
+
+                    # Verification evidence
+                    "telegram_chat_id": restaurant.kitchen_chat_id,
+                    "telegram_member_status": member_status,
+                    "telegram_member_verified_at": now.isoformat(),
+                }
+
+                AuditLog.objects.create(
+                    dine_session=dine_session,
+                    action='MANUAL_PAID',
+                    performed_by=None,
+                    snapshot_data=snapshot_data,
+                    reason=f"Marked as paid via {payment_method} by waiter",
+                )
+
+                logger.info(
+                    f"Table {dine_session.table_number} "
+                    f"(session {checkout_session.session_id}) "
+                    f"marked paid via {payment_method} by waiter "
+                    f"telegram_id={waiter_telegram_id} (status={member_status}). "
+                    f"Total: ₦{total_ordered_value:,.2f}"
+                )
+
+            # ─── 6. RESPONSE (outside transaction — already committed) ───
+            return Response({
+                "success": True,
+                "message": f"Payment recorded via {payment_method}.",
+                "data": {
+                    "payment_status": "paid",
+                    "amount_received": str(checkout_session.amount_received),
+                    "payment_in_progress": False,
+                    "transaction_type": payment_method,
+                },
+            }, status=201)
+
+        except Exception as e:
+            logger.exception(f"SavePosCashWaiterAPIView error: {e}")
+            return Response(
+                {"error": "Internal server error."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+save_pos_cash_waiter_api_view = SavePosCashWaiterAPIView.as_view()

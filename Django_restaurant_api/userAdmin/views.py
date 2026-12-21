@@ -1,6 +1,7 @@
 from datetime import date, timedelta, time  # For TimeField defaults
 from django.db.models.functions import TruncDate
 from decimal import Decimal
+from payments.utils import create_ledger_entry
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
 from django.db.models import Sum, OuterRef, Subquery, Count
@@ -13,6 +14,7 @@ import math
 from django.db import transaction, IntegrityError
 from django.core.cache import cache
 import redis
+from django.urls import reverse
 from django.conf import settings
 import requests
 from orders.models import KITCHEN_STATUS_CHOICES, OrderBatch, Product, OrderBatchItem, Category, CheckoutSession
@@ -22,6 +24,7 @@ from .decorators import admin_required, owner_required
 from django.views.decorators.http import require_POST
 
 from django.core.exceptions import PermissionDenied
+from payments.service import calculate_payment_amounts
 
 from restaurants.models import (
     Restaurant, RestaurantDeliveryOpeningHours, 
@@ -588,8 +591,6 @@ def dine_in_orders(request, restaurant_id=None):
         )
         .order_by('-date_created')
     )
-
-
 
     if restaurant.business_type == 'hotel':
         sessions = sessions.filter(payment_status='paid')
@@ -1451,7 +1452,7 @@ def cancel_dine_in_session(request):
 
         # ─── 3. FETCH SESSION ───
         try:
-            session = DineInOTPSession.objects.select_for_update().select_related('restaurant').get(
+            dine_session = DineInOTPSession.objects.select_for_update().select_related('restaurant').get(
                 session_id=session_id,
                 restaurant=restaurant # 🔒 Scope to this restaurant
             )
@@ -1459,10 +1460,10 @@ def cancel_dine_in_session(request):
             return JsonResponse({"error": "Session not found or does not belong to your restaurant."}, status=404)
 
         # ─── 4. STATE CHECKS ───
-        if session.status in ['cancelled', 'expired']:
-            return JsonResponse({"error": f"Cannot cancel a session that is already {session.status}."}, status=400)
+        if dine_session.status in ['cancelled', 'expired']:
+            return JsonResponse({"error": f"Cannot cancel a session that is already {dine_session.status}."}, status=400)
         
-        checkout_session = getattr(session, 'checkout_session', None)
+        checkout_session = getattr(dine_session, 'checkout_session', None)
         if checkout_session and checkout_session.payment_status == 'paid':
             return JsonResponse({"error": "Cannot cancel: Payment has already been completed."}, status=400)
 
@@ -1480,23 +1481,36 @@ def cancel_dine_in_session(request):
                 })
                 total_ordered_value += batch.total_price
 
+
         snapshot_data = {
-            "table_number": session.table_number,
-            "waiter_telegram_id": session.waiter_telegram_id,
-            "waiter_username": session.waiter_username,
-            "checkout_session_id": checkout_session.session_id if checkout_session else None,
-            "total_orders_value": float(total_ordered_value), # 👈 FIX: Cast to float for JSON
-            "order_batches": batches
+            "table_number": dine_session.table_number,
+            "waiter_telegram_id": dine_session.waiter_telegram_id,
+            "waiter_username": dine_session.waiter_username,
+            "checkout_session_id": checkout_session.session_id,
+            "total_orders_value": float(total_ordered_value),
+            "order_batches": batches_snapshot,
+            "payment_method": None,
+
+            # ─── Performer snapshot (frozen at action time) ───
+            "performed_by_type": "admin_user",
+            "performed_by_id": request.user.id,
+            "performed_by_email": request.user.email or None,
+            "performed_by_name": request.user.get_full_name() or request.user.email,
+            "performed_by_role": membership.role,
+            "performed_by_role_display": membership.get_role_display(),
         }
 
+
         # ─── 6. PROCESS CANCELLATION ───
-        session.status = 'cancelled'
-        session.cancelled_by = membership
-        session.cancellation_reason = reason
-        session.cancelled_at = timezone.now()
-        session.save(update_fields=[
+        now = timezone.now()
+        dine_session.status = 'cancelled'
+        dine_session.cancelled_by = request.user
+        dine_session.cancellation_reason = reason
+        dine_session.cancelled_at = now
+        dine_session.closed_at = now
+        dine_session.save(update_fields=[
             'status', 'cancelled_by', 
-            'cancellation_reason', 'cancelled_at'
+            'cancellation_reason', 'cancelled_at', 'closed_at'
         ])
 
         if checkout_session:
@@ -1504,16 +1518,16 @@ def cancel_dine_in_session(request):
             checkout_session.payment_in_progress = False
             checkout_session.save(update_fields=['is_active', 'payment_in_progress'])
 
-        session.participants.filter(status='accepted').update(
+        dine_session.participants.filter(status='accepted').update(
             status='removed', 
             removed_at=timezone.now()
         )
 
         # ─── 7. IMMUTABLE AUDIT LOG ───
         AuditLog.objects.create(
-            session=session,
+            dine_session=dine_session,
             action='CANCELLED',
-            performed_by=membership,
+            performed_by=request.user,
             snapshot_data=snapshot_data,
             reason=reason
         )
@@ -1541,104 +1555,299 @@ def cancel_dine_in_session(request):
 
 
 
-from django.shortcuts import render
-from django.db.models import Sum
-from django.utils import timezone
-from orders.models import DineInOTPSession, OrderBatch, AuditLog
-from .utils import get_admin_restaurant
+
+
+
+
 
 
 def _build_table_timeline(dine_session):
     """
-    Helper function to build the chronological timeline for a single session.
-    Returns: (timeline_events, total_amount)
+    Build the chronological timeline for a single session.
+    Returns: (timeline_events, financials_dict)
     """
     events = []
-    total_amount = 0
+    kitchen_total = Decimal('0.00')
+    vat_amount = Decimal('0.00')
+    bank_fee = Decimal('0.00')
+    financial_total = Decimal('0.00')
 
-    # 1. Table Opened
+    # ─── 1. Table Opened ───
     events.append({
         "time": dine_session.created_at,
         "title": "Table Opened",
         "description": f"Waiter: {dine_session.waiter_username}",
         "icon": "🪑",
-        "is_alert": False
+        "is_alert": False,
     })
 
-    # 2. Participants Joined
-    for p in dine_session.participants.all():
+    # ─── 2. Participants Joined ───
+    for participant in dine_session.participants.all():
+        user = participant.user
 
-        # Fallback to user ID if username is missing
-        username = p.user.username or p.user.first_name or "Unknown User"
+        if not user:
+            username = "Unknown User"
+        else:
+            raw_username = (user.username or "").strip()
+            if raw_username.lower() == "none":
+                raw_username = ""
+
+            username = (
+                raw_username
+                or (user.first_name or "").strip()
+                or "Unknown User"
+            )
+
         events.append({
-            "time": p.requested_at,
+            "time": participant.requested_at,
             "title": f"{username} joined",
             "description": "Participant connected to table",
             "icon": "👥",
-            "is_alert": False
+            "is_alert": False,
         })
 
-    # 3. Orders & Total Amount Calculation
-    if hasattr(dine_session, 'checkout_session') and dine_session.checkout_session:
+    # ─── 3. Orders & financial breakdown ───
+    checkout = getattr(dine_session, 'checkout_session', None)
 
-        batches = dine_session.checkout_session.session_batches.all()
-
-        for batch in batches:
-            total_amount += batch.total_price
+    if checkout:
+        for batch in checkout.session_batches.all():
+            kitchen_total += batch.total_price
             events.append({
                 "time": batch.date_created,
-                "title": f"Order #{batch.bid} Sent",
-                "description": f"Amount: ₦{batch.total_price:,.2f} | Status: {batch.status}",
+                "title": f"Order [#{batch.bid}] Sent",
+                "description": f"Food: ₦{batch.total_price:,.2f}",
                 "icon": "📝",
-                "is_alert": False
+                "is_alert": False,
             })
 
-        # 4. Payments (Webhook received)
-        if dine_session.checkout_session.paid_at:
+        # 👇 THE ONLY RULE
+        if checkout.payment_status == 'paid' and checkout.amount_received:
+            financial_total = checkout.amount_received
+            vat_amount = checkout.vat_amount or Decimal('0.00')
+            bank_fee = checkout.bank_fee or Decimal('0.00')
+        elif kitchen_total > 0:
+            amounts = calculate_payment_amounts(
+                kitchen_total, 'dine_in', dine_session.restaurant
+            )
+            financial_total = amounts['transfer_total']
+            vat_amount = amounts['vat']
+            bank_fee = amounts['transfer_fee']
+
+        # ─── 4. Webhook payment received ───
+        if checkout.paid_at:
             events.append({
-                "time": dine_session.checkout_session.paid_at,
+                "time": checkout.paid_at,
                 "title": "Webhook Payment Received",
-                # get_transaction_type_display() extracts the human readable format transaction_type
-                "description": f"Method: {dine_session.checkout_session.get_transaction_type_display() or 'Transfer'}",
+                "description": (
+                    f"Method: {checkout.get_transaction_type_display() or 'Transfer'} | "
+                    f"₦{financial_total:,.2f}"
+                ),
                 "icon": "✅",
-                "is_alert": False
+                "is_alert": False,
             })
 
-    # 5. Audit Logs (Cancellations / Manual Waiter/Manager Actions)
+    # ─── 5. Audit logs ───
     for log in dine_session.audit_logs.all():
-        
-        # Determine if this specific log is an alert
-        is_alert = (log.action == 'CANCELLED' and total_amount > 0)
-        
-        # Get the name of the person who performed the action
+        is_alert = (log.action == 'CANCELLED' and kitchen_total > 0)
+
+        snapshot = log.snapshot_data or {}
+        performer_type = snapshot.get('performed_by_type')
+        snapshot_name = snapshot.get('performed_by_name') or ""
+        snapshot_role_display = snapshot.get('performed_by_role_display') or ""
+
         performer_name = "System"
-        
-        if log.performed_by:
-            if log.performed_by.user:
-                performer_name = log.performed_by.user.get_full_name() or log.performed_by.user.email
+        role_suffix = ""
+
+        if performer_type == 'telegram_waiter':
+
+            # Waiter path — everything comes from the frozen snapshot.
+            # No DB lookup, no membership query.
+            performer_name = snapshot_name or "Unknown Waiter"
+            if snapshot_role_display:
+                role_suffix = f" ({snapshot_role_display})"
+
+        elif performer_type == 'admin_user':
+
+            # Manager/owner path — also fully from the snapshot.
+            performer_name = snapshot_name or "Unknown Admin"
+            if snapshot_role_display:
+                role_suffix = f" ({snapshot_role_display})"
+
+        elif log.performed_by:
+            # Legacy admin log written before snapshot fields existed.
+            # Use the prefetched memberships list — do NOT call .filter()
+            # on the manager, it bypasses the prefetch cache and fires
+            # a new query per audit log.
+            performer_name = log.performed_by.get_full_name() or log.performed_by.email
+
+            membership = next(
+                (
+                    candidate
+                    for candidate in log.performed_by.memberships.all()
+                    if candidate.restaurant_id == dine_session.restaurant_id
+                ),
+                None,
+            )
+            if membership:
+                role_suffix = f" ({membership.get_role_display()})"
+
+        parts = [f"By {performer_name}{role_suffix}"]
+        if log.reason:
+            parts.append(f"Reason: {log.reason}")
+
+        if is_alert:
+            charges = abs(financial_total - kitchen_total)
+            parts.append(
+                f"Uncollected: ₦{financial_total:,.2f} "
+                f"(Food ₦{kitchen_total:,.2f} + VAT & Service Fee ₦{charges:,.2f})"
+            )
 
         events.append({
             "time": log.created_at,
             "title": f"{log.get_action_display()}",
-            "description": f"By {performer_name} | Reason: {log.reason}",
+            "description": " | ".join(parts),
             "icon": "🚨",
-            "is_alert": is_alert
+            "is_alert": is_alert,
         })
 
-    # Sort chronologically
     events.sort(key=lambda x: x["time"])
+
+    return events, {
+        "food": kitchen_total,
+        "vat": vat_amount,
+        "bank_fee": bank_fee,
+        "total": financial_total,
+    }
+
+
     
-    return events, total_amount
+# @admin_required
+# def audit_dashboard_view(request):
+#     membership = get_admin_restaurant(request)
+#     restaurant = membership.restaurant
+#     today = timezone.now().date()
+
+#     # ─── 2. KPI AGGREGATIONS ───
+#     base_batch_query = OrderBatch.objects.filter(
+#         restaurant=restaurant,
+#         date_created__date=today,
+#         checkout_session__payment_status='paid'
+#     )
+
+#     total_revenue = base_batch_query.aggregate(Sum('total_price'))['total_price__sum'] or 0
+
+#     total_cash_pos = base_batch_query.filter(
+#         checkout_session__transaction_type__in=['cash', 'pos']
+#     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
+
+#     total_transfer = base_batch_query.filter(
+#         checkout_session__transaction_type='transfer'
+#     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
 
 
+
+#     # ─── 3. SESSIONS & FRAUD DETECTION ───
+#     dine_sessions_today = DineInOTPSession.objects.filter(
+#         restaurant=restaurant,
+#         status__in=['verified', 'expired', 'cancelled'],
+#     ).select_related(
+#         'checkout_session',
+#         'cancelled_by',
+#     ).prefetch_related(
+#         'participants',
+#         'participants__user',
+#         'audit_logs',
+#         'audit_logs__performed_by',
+#         'audit_logs__performed_by__memberships',
+#         'checkout_session__session_batches',
+#         'checkout_session__session_batches__telegram_user'
+#     ).order_by('-id')
+
+
+#     dine_sessions_data = []
+#     suspicious_count = 0
+
+#     for dine_session in dine_sessions_today:
+#         timeline, financials = _build_table_timeline(dine_session)
+
+#         kitchen_total = financials['food']
+
+#         fraud_flag = "NORMAL"
+#         # if dine_session.status == 'cancelled' and kitchen_total > 0:
+#         if dine_session.status == 'cancelled':
+#             fraud_flag = "CRITICAL"
+#             suspicious_count += 1
+#         elif dine_session.audit_logs.filter(action='MANUAL_PAID').exists():
+#             fraud_flag = "SUSPICIOUS"
+#             suspicious_count += 1
+
+#         checkout = getattr(dine_session, 'checkout_session', None)
+#         checkout_session_id = checkout.session_id if checkout else None
+
+#         transaction_type = checkout.transaction_type if checkout else None
+#         checkout_url = (
+#             reverse('useradmin:dine-in-order-details',
+#                     kwargs={'session_id': checkout.session_id})
+#             if checkout else None
+#         )
+
+#         dine_sessions_data.append({
+#             "id": dine_session.session_id,
+#             "checkout_session_id": checkout_session_id,
+#             "table_number": dine_session.table_number,
+#             "waiter_name": dine_session.waiter_username,
+#             "waiter_telegram_id": dine_session.waiter_telegram_id,   # 👈 ADD THIS LINE
+
+#             "opened_at": dine_session.created_at,
+#             "closed_at": dine_session.closed_at,
+#             "status": dine_session.status,
+#             "amount": financials['total'],
+#             "kitchen_value": financials['food'],
+#             "vat_service_fee": financials['total'] - financials['food'],  # 👈 this
+            
+#             "transaction_type": transaction_type,   # 👈 new
+#             "checkout_url": checkout_url,           # 👈 new
+#             "fraud_flag": fraud_flag,
+#             "timeline": timeline,
+#         })
+
+#     # ─── 4. LEADERBOARD (placeholder) ───
+#     leaderboard = [
+#         {"name": "John Doe", "orders_count": 50, "shrinkage": 15, "unaccounted_value": 50000},
+#         {"name": "Sarah Jane", "orders_count": 40, "shrinkage": 1, "unaccounted_value": 2000},
+#     ]
+
+#     context = {
+#         "total_revenue": total_revenue,
+#         "total_cash_pos": total_cash_pos,
+#         "total_transfer": total_transfer,
+#         "suspicious_count": suspicious_count,
+#         "sessions": dine_sessions_data,
+#         "leaderboard": leaderboard,
+#     }
+
+#     return render(request, 'useradmin/audit_dashboard2.html', context)
+
+
+# manual_paid_logs = AuditLog.objects.filter(
+#     dine_session_id=OuterRef('pk'),  # Replace with your actual ForeignKey field name
+#     action='MANUAL_PAID',
+# )
+
+# suspicious_count = dine_sessions_today.filter(
+#     Q(status='cancelled') | Exists(manual_paid_logs)
+# ).count()
+
+
+from django.db.models import BooleanField, Case, Exists, OuterRef, Value, When
+
+@admin_required
 def audit_dashboard_view(request):
-    # ─── 1. GET RESTAURANT ───
     membership = get_admin_restaurant(request)
     restaurant = membership.restaurant
     today = timezone.now().date()
 
     # ─── 2. KPI AGGREGATIONS ───
-    # We query OrderBatch directly, filtering by paid status and today's date
     base_batch_query = OrderBatch.objects.filter(
         restaurant=restaurant,
         date_created__date=today,
@@ -1646,74 +1855,113 @@ def audit_dashboard_view(request):
     )
 
     total_revenue = base_batch_query.aggregate(Sum('total_price'))['total_price__sum'] or 0
-    
+
     total_cash_pos = base_batch_query.filter(
         checkout_session__transaction_type__in=['cash', 'pos']
     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
-    
+
     total_transfer = base_batch_query.filter(
         checkout_session__transaction_type='transfer'
     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
 
+    manual_paid_logs = AuditLog.objects.filter(
+        dine_session_id=OuterRef('pk'),
+        action='MANUAL_PAID',
+    )
+
     # ─── 3. SESSIONS & FRAUD DETECTION ───
     dine_sessions_today = DineInOTPSession.objects.filter(
-        restaurant=restaurant, 
-        created_at__date=today
+        restaurant=restaurant,
+        created_at__date=today,
+    ).exclude(
+        status='pending',
     ).select_related(
-        'checkout_session', 
-        'cancelled_by', 
-        'cancelled_by__user', 
-        'cancelled_by__customer_user'
+        'checkout_session',
+        'cancelled_by',
     ).prefetch_related(
-        'participants', 
+        'participants',
         'participants__user',
         'audit_logs',
         'audit_logs__performed_by',
-        'audit_logs__performed_by__user',
-        'audit_logs__performed_by__customer_user',
-        'checkout_session__session_batches'
-    )
+        'audit_logs__performed_by__memberships',
+        'checkout_session__session_batches',
+        'checkout_session__session_batches__telegram_user'
+    ).annotate(
+        is_suspicious=Case(
+            When(Q(status='cancelled') | Exists(manual_paid_logs), then=Value(True)),
+            default=Value(False),
+            output_fields=BooleanField()
+        )
+    ).order_by('-id')
+
+    # Count suspicious sessions across the full day (before tab filter)
+    suspicious_count = dine_sessions_today.filter(is_suspicious=True).count()
+
+    status = (request.GET.get('status') or "").lower()
+    if status == 'paid':
+        dine_sessions_today = dine_sessions_today.filter(
+            checkout_session__payment_status='paid'
+        )
+    elif status == 'unpaid':
+        dine_sessions_today = dine_sessions_today.filter(
+            checkout_session__payment_status='unpaid'
+        ).exclude(
+            status='cancelled'
+        )
+    elif status == 'cancelled':
+        dine_sessions_today = dine_sessions_today.filter(
+            status='cancelled'
+        )
 
     dine_sessions_data = []
-    suspicious_count = 0
 
     for dine_session in dine_sessions_today:
+        timeline, financials = _build_table_timeline(dine_session)
 
-        # Build the timeline and calculate total amount
-        timeline, total_amount = _build_table_timeline(dine_session)
-
-        # Determine the global fraud flag for the session row
         fraud_flag = "NORMAL"
-        
-        # If the session was cancelled but has orders, it is CRITICAL
-        if dine_session.status == 'cancelled' and total_amount > 0:
-            fraud_flag = "CRITICAL"
-            suspicious_count += 1
-            
-        # If there is a manual payment audit log, flag as SUSPICIOUS
-        elif dine_session.audit_logs.filter(action='MANUAL_PAID').exists():
-            fraud_flag = "SUSPICIOUS"
+        if dine_session.is_suspicious:
+            if dine_session.status == 'cancelled':
+                fraud_flag = "CRITICAL"
+            else:
+                # manually closed checkoutsession as paid
+                fraud_flag = "SUSPICIOUS"
+
+        checkout = getattr(dine_session, 'checkout_session', None)
+        checkout_session_id = checkout.session_id if checkout else None
+
+        transaction_type = checkout.transaction_type if checkout else None
+        checkout_url = (
+            reverse('useradmin:dine-in-order-details',
+                    kwargs={'session_id': checkout.session_id})
+            if checkout else None
+        )
 
         dine_sessions_data.append({
             "id": dine_session.session_id,
+            "checkout_session_id": checkout_session_id,
             "table_number": dine_session.table_number,
             "waiter_name": dine_session.waiter_username,
+            "waiter_telegram_id": dine_session.waiter_telegram_id,
+
             "opened_at": dine_session.created_at,
             "closed_at": dine_session.closed_at,
             "status": dine_session.status,
-            "amount": total_amount,
+            "amount": financials['total'],
+            "kitchen_value": financials['food'],
+            "vat_service_fee": financials['total'] - financials['food'],
+
+            "transaction_type": transaction_type,
+            "checkout_url": checkout_url,
             "fraud_flag": fraud_flag,
-            "timeline": timeline
+            "timeline": timeline,
         })
 
-    # ─── 4. LEADERBOARD (Mockup) ───
-    # Note: In a real production environment, you should aggregate this using the ORM.
+    # ─── 4. LEADERBOARD (placeholder) ───
     leaderboard = [
         {"name": "John Doe", "orders_count": 50, "shrinkage": 15, "unaccounted_value": 50000},
         {"name": "Sarah Jane", "orders_count": 40, "shrinkage": 1, "unaccounted_value": 2000},
     ]
 
-    # ─── 5. CONTEXT ───
     context = {
         "total_revenue": total_revenue,
         "total_cash_pos": total_cash_pos,
@@ -1723,7 +1971,267 @@ def audit_dashboard_view(request):
         "leaderboard": leaderboard,
     }
 
-    return render(request, 'useradmin/audit_dashboard.html', context)
+    return render(request, 'useradmin/audit_dashboard2.html', context)
+
+@csrf_protect
+@require_POST
+@admin_required
+def save_pos_cash_manager_override(request):
+    """
+    Manager/Owner override view to mark a dine-in table as paid via cash or POS.
+
+    This is a traditional Django view (JsonResponse) for the audit dashboard.
+    Unlike the waiter endpoint, managers and owners can close ANY table in
+    their restaurant — waiter isolation does not apply here. The audit log
+    records who overrode the table so the timeline reads:
+
+        "By John Doe (Manager)"   or   "By Sarah Jane (Owner)"
+
+    Scope is enforced: a manager can only close tables belonging to their
+    own restaurant (via `get_admin_restaurant`).
+
+    Endpoint is intentionally separate from `SavePosCashWaiterAPIView`
+    because:
+      - Waiters are unauthenticated Telegram users → group + ownership checks
+      - Managers are Django-auth users → trust request.user + membership role
+      - Mixing both in one endpoint would create an ambiguous performer snapshot
+    """
+
+    ACCEPTED_PAYMENT_METHODS = ('cash', 'pos')
+
+    try:
+        # ─── 1. GET MEMBERSHIP ───
+        membership = get_admin_restaurant(request)
+        if not membership:
+            return JsonResponse(
+                {"error": "No restaurant associated with this account."},
+                status=403,
+            )
+
+        restaurant = membership.restaurant
+
+        # ─── 2. PARSE REQUEST (JSON or form-encoded) ───
+        if request.content_type == 'application/json':
+            data = json.loads(request.body)
+        else:
+            data = request.POST
+
+        session_id = data.get('session_id')
+        payment_method = (data.get('payment_method') or '').lower()
+
+        if not session_id:
+            return JsonResponse({"error": "Missing session_id."}, status=400)
+
+        if payment_method not in ACCEPTED_PAYMENT_METHODS:
+            return JsonResponse(
+                {"error": f"payment_method must be one of {ACCEPTED_PAYMENT_METHODS}."},
+                status=400,
+            )
+
+        # ─── 3. TRANSACTION: LOCK, VERIFY, MARK PAID ───
+        with transaction.atomic():
+            try:
+                checkout_session = (
+                    CheckoutSession.objects
+                    .select_for_update(of=('self',))
+                    .select_related('dine_session', 'dine_session__restaurant')
+                    .get(
+                        session_id=session_id,
+                        restaurant=restaurant,          # 🔒 scoped to this restaurant
+                        service_mode='dine_in',
+                    )
+                )
+            except CheckoutSession.DoesNotExist:
+                return JsonResponse(
+                    {"error": "Checkout session not found or does not belong to your restaurant."},
+                    status=404,
+                )
+
+            dine_session = checkout_session.dine_session
+            if not dine_session:
+                return JsonResponse(
+                    {"error": "No dine-in session attached to this checkout."},
+                    status=400,
+                )
+
+            # Idempotency — a double-click on the dashboard
+            if checkout_session.payment_status == 'paid':
+                return JsonResponse({
+                    "success": True,
+                    "already_paid": True,
+                    "message": "This session was already marked as paid.",
+                }, status=200)
+
+            # State checks
+            if not checkout_session.is_active or not checkout_session.payment_in_progress:
+                return JsonResponse(
+                    {"error": "This session is no longer awaiting payment."},
+                    status=400,
+                )
+
+            if dine_session.status in ('cancelled', 'expired'):
+                return JsonResponse(
+                    {"error": f"Cannot pay: session is already {dine_session.status}."},
+                    status=400,
+                )
+
+            # ─── 4. SNAPSHOT ORDER BATCHES BEFORE MUTATING ───
+            batches_snapshot = []
+            total_ordered_value = Decimal('0.00')
+
+            for batch in OrderBatch.objects.filter(checkout_session=checkout_session):
+                batches_snapshot.append({
+                    "batch_id": batch.bid,
+                    "status": batch.status,
+                    "total_price": str(batch.total_price),
+                })
+                total_ordered_value += batch.total_price
+
+            # ─── 5. MARK PAID ───
+            now = timezone.now()
+
+            checkout_session.transaction_type = payment_method
+            checkout_session.payment_status = 'paid'
+            checkout_session.amount_received = checkout_session.expected_amount
+            checkout_session.payment_in_progress = False
+            checkout_session.is_active = False
+            checkout_session.waiter_for_payment = dine_session.waiter_telegram_id
+            checkout_session.paid_at = now
+
+            checkout_session.save(update_fields=[
+                'transaction_type',
+                'payment_status',
+                'amount_received',
+                'payment_in_progress',
+                'is_active',
+                'waiter_for_payment',
+                'paid_at',
+            ])
+
+            OrderBatch.objects.filter(
+                checkout_session=checkout_session
+            ).update(payment_status='paid')
+
+            dine_session.status = 'expired'
+            dine_session.closed_at = now
+            dine_session.save(update_fields=['status', 'closed_at'])
+
+            # ─── 6. LEDGER ───
+            create_ledger_entry(checkout_session, payment_method)
+
+            # ─── 7. AUDIT LOG (manager/owner snapshot) ───
+            snapshot_data = {
+
+                # Session snapshot
+                "table_number": dine_session.table_number,
+                "waiter_telegram_id": dine_session.waiter_telegram_id,
+                "waiter_username": dine_session.waiter_username,
+                "checkout_session_id": checkout_session.session_id,
+                "total_orders_value": float(total_ordered_value),
+                "order_batches": batches_snapshot,
+                "payment_method": payment_method,
+
+                # Performer snapshot
+                "performed_by_type": "admin_user",
+                "performed_by_id": request.user.id,
+                "performed_by_email": request.user.email or None,
+                "performed_by_name": request.user.get_full_name() or request.user.email,
+                "performed_by_role": membership.role,
+                "performed_by_role_display": membership.get_role_display(),
+
+                # Override marker (manager closed a table they did not open)
+                "is_manager_override": True,
+            }
+
+            AuditLog.objects.create(
+                dine_session=dine_session,
+                action='MANUAL_PAID',
+                performed_by=request.user,
+                snapshot_data=snapshot_data,
+                reason=f"Marked as paid via {payment_method} by {membership.get_role_display()}",
+            )
+
+            logger.info(
+                f"Table {dine_session.table_number} "
+                f"(session {checkout_session.session_id}) "
+                f"marked paid via {payment_method} by "
+                f"{request.user.get_full_name() or request.user.email} "
+                f"({membership.get_role_display()}). "
+                f"Total: ₦{total_ordered_value:,.2f}"
+            )
+
+        # ─── 8. RESPONSE ───
+        return JsonResponse({
+            "success": True,
+            "message": f"Payment recorded via {payment_method}.",
+            "data": {
+                "payment_status": "paid",
+                "amount_received": str(checkout_session.amount_received),
+                "payment_in_progress": False,
+                "transaction_type": payment_method,
+            },
+        }, status=201)
+
+    except Exception as e:
+        logger.exception(f"save_pos_cash_manager_override error: {e}")
+        return JsonResponse({"error": "Internal server error."}, status=500)
+
+
+@csrf_protect
+@require_POST
+@admin_required
+def notify_waiter_view(request):
+    membership = get_admin_restaurant(request)
+    if not membership:
+        return JsonResponse({"error": "No restaurant on this account."}, status=403)
+
+    restaurant = membership.restaurant
+    session_id = (request.POST.get("session_id") or "").strip()
+    if not session_id:
+        return JsonResponse({"error": "Missing session_id."}, status=400)
+
+    try:
+        dine_session = DineInOTPSession.objects.get(
+            session_id=session_id, restaurant=restaurant
+        )
+    except DineInOTPSession.DoesNotExist:
+        return JsonResponse({"error": "Session not found."}, status=404)
+
+    waiter_id = dine_session.waiter_telegram_id
+    if not waiter_id:
+        return JsonResponse({"error": "No waiter ID on this session."}, status=400)
+
+    token = restaurant.get_bot_token()
+    requester = request.user.get_full_name() or request.user.email or "Manager"
+    role = membership.role.title()
+    text = (
+        f"🔔 Restaurant {role} wants to see you\n"
+        f"Table {dine_session.table_number} · {restaurant.name}\n"
+    )
+
+    bot = Bot(token=token)
+
+    try:
+        bot.send_message(chat_id=waiter_id, text=text, timeout=10)
+    except TelegramError as e:
+        logger.warning("Waiter DM failed for %s: %s", waiter_id, e)
+
+    # Fallback: mention in the restaurant group
+    group_id = restaurant.kitchen_chat_id
+    if group_id:
+        try:
+            bot.send_message(
+                chat_id=group_id,
+                text=f"{text}\n[Waiter](tg://user?id={waiter_id})",
+                parse_mode="Markdown",
+                timeout=10,
+            )
+            return JsonResponse({"success": True, "via": "group"})
+        except TelegramError as e:
+            logger.error("Group fallback failed: %s", e)
+
+    return JsonResponse({"error": "Could not reach waiter."}, status=502)
+
 
 
 

@@ -9,7 +9,7 @@ import uuid
 import requests
 from django.shortcuts import redirect
 
-from payments.service import calculate_payment_amounts, generate_transaction_reference, get_vpay_public_key
+from payments.service import calculate_payment_amounts, generate_transaction_reference
 from restaurants.services import get_coords
 
 from .utils import is_delivery_available
@@ -721,7 +721,6 @@ class OrderBatchListCreateAPIView(APIView):
                 service_mode=service_mode, 
                 delivery_info=delivery_info,
                 platform=platform,
-                payment_method=payment_method,
                 delivery_fee=delivery_fee ,
                 amounts=amounts,
                 business_type=business_type
@@ -811,13 +810,13 @@ class OrderBatchListCreateAPIView(APIView):
                     "final_amount": final_amount,
                 }
                 
-                return Response(data, status=status.HTTP_201_CREATED)
-        except IntegrityError as e:
-            
-            # Race condition: someone else already created it
-            batch = get_object_or_404(OrderBatch, telegram_user=user, idempotency_key=idempotency_key, restaurant=restaurant)
-            serializer = OrderBatchSerializer(batch)
-            return Response(serializer.data, status=status.HTTP_200_OK)
+                return Response(data, status=status.HTTP_201_CREATED)            
+        except IntegrityError:
+            # Transaction is broken — cannot query. Return a clean 409.
+            return Response(
+                {"success": False, "message": "Conflict occurred. Please refresh and try again.", "code": "CONFLICT"},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         except OperationalError:
             
@@ -834,23 +833,16 @@ class OrderBatchListCreateAPIView(APIView):
                 {"message": "Internal server error."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+        
 
     # 3. In your order creation logic
     def create_order_session(
-            self, restaurant, user, service_mode, platform, payment_method,
+            self, restaurant, user, service_mode, platform,
             amounts, business_type, dine_session=None,
             delivery_info=None, delivery_fee=None
         ):
 
         final_amount = Decimal('0.00')
-        charges = Decimal('0.00')
-        
-        if payment_method == "transfer":
-            final_amount = amounts['transfer_total']
-            charges = amounts['transfer_fee']
-        elif payment_method == "card": 
-            final_amount = amounts["card_total"]
-            charges = amounts['card_fee']
                 
         # 🔥 NEW: Handle sessions based on service_mode
         if service_mode == 'delivery':
@@ -921,7 +913,6 @@ class OrderBatchListCreateAPIView(APIView):
                     is_active=True,
                     payment_status='unpaid',
                     platform=platform,
-                    transaction_type=payment_method,
                     dine_session=dine_session
                 )
 
