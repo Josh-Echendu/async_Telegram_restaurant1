@@ -734,7 +734,8 @@ class DineInSessionParticipant(models.Model):
         ('declined', 'Declined by host'),
         ('removed', 'Removed after being accepted'),
     )
-
+    
+    pat_id = ShortUUIDField(unique=True, prefix='pat', length=10, max_length=20, alphabet=ALPHABET, db_index=True)
     session = models.ForeignKey(DineInOTPSession, on_delete=models.CASCADE, related_name='participants', db_index=True)
     user = models.ForeignKey('userAuths.TelegramUser', on_delete=models.CASCADE, db_index=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
@@ -812,7 +813,7 @@ class AuditLog(models.Model):
         ordering = ['-created_at']
         indexes = [
             models.Index(fields=['dine_session', 'action']),
-            models.Index(fields=['performed_by', 'action']),
+            models.Index(fields=['performed_by']),
         ]
 
 

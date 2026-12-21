@@ -2,7 +2,6 @@
 {% load static %}
 {% load humanize %}
 
-
 {% block content %}
 
 {% csrf_token %}
@@ -44,15 +43,33 @@
       linear-gradient(90deg, rgba(0,0,0,0.03) 1px, transparent 1px);
     background-size: 20px 20px;
   }
+
+  @keyframes audit-event-slide {
+    from { opacity: 0; transform: translateX(-8px); }
+    to   { opacity: 1; transform: translateX(0); }
+  }
+  .audit-event { animation: audit-event-slide 0.35s ease-out both; }
+
+  [x-cloak] { display: none !important; }
 </style>
 
 {{ sessions|json_script:"audit-sessions-data" }}
 
 <div class="px-4 sm:px-6 lg:px-8 py-6 space-y-6" x-data="{
+
+        restaurantTimezone: '{{ restaurant.timezone|default:'Africa/Lagos' }}',
+
+        payOpen: false,
+        paySession: null,
+        payMethod: '',
+        payLoading: false,
+        payError: '',
+        paySuccess: false,
+
+
         modalOpen: false,
         modalSession: null,
 
-        // Cancellation modal state
         cancelOpen: false,
         cancelSession: null,
         cancelReason: '',
@@ -69,7 +86,6 @@
             { value: 'Other', label: 'Other (please describe below)' },
         ],
 
-        // ===== Alpine bootstrap: configure axios + CSRF once =====
         init() {
             axios.defaults.xsrfCookieName = 'csrftoken';
             axios.defaults.xsrfHeaderName = 'X-CSRFToken';
@@ -77,16 +93,11 @@
             axios.defaults.headers.common['X-CSRFToken'] = this.getCsrfToken();
         },
 
-        // ===== CSRF token resolver: hidden input → cookie → Django var =====
         getCsrfToken() {
             const input = document.querySelector('input[name=\'csrfmiddlewaretoken\']');
-            if (input && input.value && input.value.length >= 32) {
-                return input.value;
-            }
+            if (input && input.value && input.value.length >= 32) return input.value;
             const cookieVal = this.getCookie('csrftoken');
-            if (cookieVal && cookieVal.length >= 32) {
-                return cookieVal;
-            }
+            if (cookieVal && cookieVal.length >= 32) return cookieVal;
             return '{{ csrf_token }}';
         },
 
@@ -103,9 +114,7 @@
             }
         },
 
-        closeModal() {
-            this.modalOpen = false;
-        },
+        closeModal() { this.modalOpen = false; },
 
         openCancel(id) {
             const found = this.getSessions().find(s => s.id === id);
@@ -117,8 +126,6 @@
             this.cancelSuccess = false;
             this.cancelLoading = false;
             this.cancelOpen = true;
-
-            // Focus on the reason dropdown once the modal mounts
             this.$nextTick(() => {
                 const sel = document.getElementById('cancel-reason-select');
                 if (sel) sel.focus();
@@ -157,9 +164,7 @@
                 const response = await axios.post(
                     '{% url 'useradmin:cancel-dine-in-session' %}',
                     body,
-                    {
-                        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-                    }
+                    { headers: { 'X-Requested-With': 'XMLHttpRequest' } }
                 );
 
                 const data = response.data || {};
@@ -170,15 +175,10 @@
                     return;
                 }
 
-                // Success → show confirmation, then reload so the card flips to CANCELLED
                 this.cancelSuccess = true;
-
-                setTimeout(() => {
-                    window.location.reload();
-                }, 1200);
+                setTimeout(() => { window.location.reload(); }, 1200);
 
             } catch (err) {
-                console.error('confirmCancel error:', err);
                 this.cancelError =
                     (err.response && err.response.data && err.response.data.error) ||
                     'Network error. Please check your connection and try again.';
@@ -190,30 +190,20 @@
             if (username && username !== 'None') {
                 window.open('https://t.me/' + username, '_blank', 'noopener');
             }
-
             try {
                 const body = new FormData();
                 body.append('session_id', sessionId);
-
                 const response = await axios.post(
                     '{% url 'useradmin:notify-waiter' %}',
                     body,
-                    {
-                        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-                    }
+                    { headers: { 'X-Requested-With': 'XMLHttpRequest' } }
                 );
-
                 const data = response.data || {};
-
                 if (!data.success) {
                     alert(data.error || 'Could not notify waiter.');
                     return;
                 }
-
-                console.log('Waiter notified:', data.message || data.via);
-
             } catch (e) {
-                console.error('notifyWaiter error:', e);
                 const msg =
                     (e.response && e.response.data && e.response.data.error) ||
                     'Could not notify waiter.';
@@ -223,14 +213,111 @@
 
         formatTime(iso) {
             if (!iso) return '';
-            return new Date(iso).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+            return new Date(iso).toLocaleTimeString('en-US', {
+                timeZone: this.restaurantTimezone,
+                hour: 'numeric',
+                minute: '2-digit',
+                hour12: true
+            });
         },
 
         formatMoney(val) {
             return Number(val || 0).toLocaleString('en-NG');
-        }
+        },
+
+        formatDuration(isoNow, isoPrev) {
+            if (!isoNow || !isoPrev) return '';
+            const diffMs = new Date(isoNow) - new Date(isoPrev);
+            if (diffMs < 0) return '';
+            const mins = Math.floor(diffMs / 60000);
+            if (mins < 1) return '< 1 min';
+            if (mins < 60) return `+${mins} min`;
+            const hrs = Math.floor(mins / 60);
+            const rem = mins % 60;
+            return `+${hrs}h${rem ? ' ' + rem + 'm' : ''}`;
+        },
+
+        sessionDuration(openedAt, closedAt, paymentStatus, status) {
+            if (!openedAt) return '';
+
+            const isFinished = paymentStatus === 'paid' || status === 'cancelled' || status === 'expired';
+
+            // Legacy paid/cancelled rows with no closed_at should not show 842h
+            if (isFinished && !closedAt) return '—';
+
+            const end = closedAt ? new Date(closedAt) : new Date();
+            const diffMs = end - new Date(openedAt);
+            if (diffMs < 0) return '';
+
+            const mins = Math.floor(diffMs / 60000);
+            if (mins < 1) return '< 1 min';
+            if (mins < 60) return `${mins} min`;
+
+            const hrs = Math.floor(mins / 60);
+            const rem = mins % 60;
+            if (hrs >= 24) {
+                const days = Math.floor(hrs / 24);
+                return `${days}d ${hrs % 24}h`;
+            }
+            return `${hrs}h ${rem}m`;
+        },
+
+        openPay(id) {
+            const found = this.getSessions().find(s => s.id === id);
+            if (!found) return;
+            this.paySession = found;
+            this.payMethod = '';
+            this.payError = '';
+            this.paySuccess = false;
+            this.payLoading = false;
+            this.payOpen = true;
+        },
+
+        closePay() {
+            if (this.payLoading) return;
+            this.payOpen = false;
+            this.paySession = null;
+            this.payMethod = '';
+            this.payError = '';
+        },
+
+        async confirmPay() {
+            if (!this.paySession || !this.payMethod) return;
+
+            this.payLoading = true;
+            this.payError = '';
+
+            try {
+                const body = new FormData();
+                body.append('session_id', this.paySession.id);
+                body.append('payment_method', this.payMethod);
+
+                const response = await axios.post(
+                    '{% url 'useradmin:save-pos-cash-manager-override' %}',
+                    body,
+                    { headers: { 'X-Requested-With': 'XMLHttpRequest' } }
+                );
+
+                const data = response.data || {};
+
+                if (!data.success) {
+                    this.payError = data.error || 'Could not mark table as paid.';
+                    this.payLoading = false;
+                    return;
+                }
+
+                this.paySuccess = true;
+                setTimeout(() => { window.location.reload(); }, 1200);
+
+            } catch (err) {
+                this.payError =
+                    (err.response && err.response.data && err.response.data.error) ||
+                    'Network error. Please try again.';
+                this.payLoading = false;
+            }
+        },
     }"
-    x-effect="const lock = modalOpen || cancelOpen; document.body.style.overflow = lock ? 'hidden' : ''; document.documentElement.style.overflow = lock ? 'hidden' : '';">
+    x-effect="const lock = modalOpen || cancelOpen || payOpen; document.body.style.overflow = lock ? 'hidden' : ''; document.documentElement.style.overflow = lock ? 'hidden' : '';">
 
     <!-- ==================== PAGE HEADER ==================== -->
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -241,7 +328,7 @@
             <div>
                 <h1 class="text-2xl sm:text-3xl audit-italic text-gray-900 tracking-tight">Restaurant Audit</h1>
                 <p class="text-xs sm:text-sm text-gray-500 font-medium mt-0.5">
-                    Forensic session monitoring · {{ sessions|length }} session{{ sessions|length|pluralize }} today
+                    Forensic session monitoring · {{ sessions|length }} {{ status_filter }} session{{ sessions|length|pluralize }}
                 </p>
             </div>
         </div>
@@ -255,33 +342,65 @@
         </span>
     </div>
 
-    <!-- ==================== DATE PICKER / FILTERS ==================== -->
-    <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 sm:p-5">
-        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div class="flex items-center gap-3">
-                <div class="relative">
-                    <i class="fas fa-calendar-alt absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"></i>
-                    <input
-                        type="date"
-                        id="dateFilter"
-                        name="date"
-                        value="{{ selected_date|default:'' }}"
-                        class="pl-10 pr-4 py-2.5 text-sm font-medium border border-gray-200 rounded-xl bg-white focus:ring-2 focus:ring-indigo-200 focus:border-indigo-400 outline-none transition-all cursor-pointer"
-                    >
-                </div>
-            </div>
-            <div class="flex items-center gap-2 flex-wrap">
-                <button class="text-xs px-3 py-1.5 rounded-lg font-bold bg-indigo-600 text-white">Today</button>
-                <button class="text-xs px-3 py-1.5 rounded-lg font-bold bg-white border border-gray-200 text-gray-600 hover:bg-gray-50">Yesterday</button>
-                <button class="text-xs px-3 py-1.5 rounded-lg font-bold bg-white border border-gray-200 text-gray-600 hover:bg-gray-50">This Week</button>
-            </div>
+    <!-- ==================== TAB FILTER ==================== -->
+    <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-3 sm:p-4">
+        <div class="flex items-center gap-2 flex-wrap">
+
+            <a href="?status=unpaid"
+               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
+                      {% if status_filter == 'unpaid' %}
+                          bg-gradient-to-br from-amber-500 to-amber-600 text-white shadow-lg shadow-amber-500/30
+                      {% else %}
+                          bg-white border border-gray-200 text-gray-700 hover:bg-amber-50 hover:border-amber-200
+                      {% endif %}">
+                <i class="fas fa-hourglass-half text-xs"></i>
+                <span>Unpaid</span>
+                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
+                             {% if status_filter == 'unpaid' %}bg-white/25 text-white{% else %}bg-amber-100 text-amber-700{% endif %}">
+                    {{ bucket_counts.unpaid }}
+                </span>
+            </a>
+
+            <a href="?status=paid"
+               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
+                      {% if status_filter == 'paid' %}
+                          bg-gradient-to-br from-emerald-500 to-emerald-600 text-white shadow-lg shadow-emerald-500/30
+                      {% else %}
+                          bg-white border border-gray-200 text-gray-700 hover:bg-emerald-50 hover:border-emerald-200
+                      {% endif %}">
+                <i class="fas fa-check-circle text-xs"></i>
+                <span>Paid</span>
+                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
+                             {% if status_filter == 'paid' %}bg-white/25 text-white{% else %}bg-emerald-100 text-emerald-700{% endif %}">
+                    {{ bucket_counts.paid }}
+                </span>
+            </a>
+
+            <a href="?status=cancelled"
+               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
+                      {% if status_filter == 'cancelled' %}
+                          bg-gradient-to-br from-red-500 to-red-600 text-white shadow-lg shadow-red-500/30
+                      {% else %}
+                          bg-white border border-gray-200 text-gray-700 hover:bg-red-50 hover:border-red-200
+                      {% endif %}">
+                <i class="fas fa-ban text-xs"></i>
+                <span>Cancelled</span>
+                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
+                             {% if status_filter == 'cancelled' %}bg-white/25 text-white{% else %}bg-red-100 text-red-700{% endif %}">
+                    {{ bucket_counts.cancelled }}
+                </span>
+            </a>
+
+            <span class="ml-auto text-[11px] font-medium text-gray-400 flex items-center gap-1.5">
+                <i class="far fa-calendar-day"></i>
+                Today only
+            </span>
         </div>
     </div>
 
     <!-- ==================== STATS CARDS ==================== -->
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
 
-        <!-- Revenue -->
         <div class="relative bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-lg">
             <div class="absolute -top-8 -right-8 w-28 h-28 bg-gradient-to-br from-emerald-400/20 to-emerald-600/5 rounded-full blur-2xl pointer-events-none"></div>
             <div class="relative flex items-center justify-between mb-3">
@@ -294,7 +413,6 @@
             <p class="text-xl sm:text-2xl audit-italic text-gray-900 mt-1">₦{{ total_revenue|default:"0.00"|intcomma }}</p>
         </div>
 
-        <!-- Cash/POS -->
         <div class="relative bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-lg">
             <div class="absolute -top-8 -right-8 w-28 h-28 bg-gradient-to-br from-blue-400/20 to-blue-600/5 rounded-full blur-2xl pointer-events-none"></div>
             <div class="relative flex items-center justify-between mb-3">
@@ -307,7 +425,6 @@
             <p class="text-xl sm:text-2xl audit-italic text-gray-900 mt-1">₦{{ total_cash_pos|default:"0.00"|intcomma }}</p>
         </div>
 
-        <!-- Transfer -->
         <div class="relative bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-lg">
             <div class="absolute -top-8 -right-8 w-28 h-28 bg-gradient-to-br from-indigo-400/20 to-indigo-600/5 rounded-full blur-2xl pointer-events-none"></div>
             <div class="relative flex items-center justify-between mb-3">
@@ -320,7 +437,6 @@
             <p class="text-xl sm:text-2xl audit-italic text-gray-900 mt-1">₦{{ total_transfer|default:"0.00"|intcomma }}</p>
         </div>
 
-        <!-- Suspicious -->
         <div class="relative bg-white rounded-2xl p-4 sm:p-5 shadow-sm overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-lg
             {% if suspicious_count > 0 %}border border-red-200 audit-pulse-border{% else %}border border-gray-100{% endif %}">
             <div class="absolute -top-8 -right-8 w-28 h-28 bg-gradient-to-br from-red-400/20 to-red-600/5 rounded-full blur-2xl pointer-events-none"></div>
@@ -339,13 +455,18 @@
     <!-- ==================== AUDIT CARDS GRID ==================== -->
     <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         {% for session in sessions %}
-        <div class="group bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-xl flex flex-col">
+        <div class="group bg-white rounded-2xl shadow-sm border overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-xl flex flex-col
+            {% if session.fraud_flag == 'CRITICAL' %}border-red-200
+            {% elif session.fraud_flag == 'SUSPICIOUS' %}border-amber-200
+            {% else %}border-gray-100{% endif %}">
+
             <!-- ===== HEADER: Table + Status ===== -->
             <div class="flex items-start justify-between px-5 pt-5 mb-4">
                 <div class="flex items-center gap-3">
                     <div class="w-14 h-14 rounded-2xl flex items-center justify-center shadow-md
                         {% if session.fraud_flag == 'CRITICAL' %}bg-gradient-to-br from-red-500 to-red-600 shadow-red-500/30
                         {% elif session.fraud_flag == 'SUSPICIOUS' %}bg-gradient-to-br from-amber-500 to-amber-600 shadow-amber-500/30
+                        {% elif session.payment_status == 'paid' %}bg-gradient-to-br from-emerald-500 to-emerald-600 shadow-emerald-500/30
                         {% else %}bg-gradient-to-br from-indigo-500 to-indigo-600 shadow-indigo-500/30{% endif %}">
                         <i class="fas fa-chair text-white text-lg"></i>
                     </div>
@@ -362,18 +483,26 @@
                     <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-red-700 bg-red-50 px-2.5 py-1 rounded-full border border-red-100">
                         <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> CANCELLED
                     </span>
-                {% elif session.status == 'expired' %}
+                {% elif session.payment_status == 'paid' %}
                     <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100">
                         <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> PAID
                     </span>
-                {% else %}
+                {% elif session.status == 'verified' %}
                     <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-blue-700 bg-blue-50 px-2.5 py-1 rounded-full border border-blue-100">
                         <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"></span> ACTIVE
+                    </span>
+                {% elif session.status == 'expired' %}
+                    <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-gray-700 bg-gray-100 px-2.5 py-1 rounded-full border border-gray-200">
+                        <span class="w-1.5 h-1.5 rounded-full bg-gray-500"></span> EXPIRED
+                    </span>
+                {% else %}
+                    <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-gray-700 bg-gray-100 px-2.5 py-1 rounded-full border border-gray-200">
+                        <span class="w-1.5 h-1.5 rounded-full bg-gray-500"></span> UNKNOWN
                     </span>
                 {% endif %}
             </div>
 
-            <!-- ===== BODY: Details ===== -->
+            <!-- ===== BODY ===== -->
             <div class="px-5 pb-4 flex-1 flex flex-col">
                 <div class="space-y-2">
                     <div class="flex items-center justify-between text-xs">
@@ -383,7 +512,7 @@
 
                         {% if session.waiter_telegram_id %}
                         <button type="button"
-                                data-username="{{ session.waiter_username|default:'' }}"
+                                data-username="{{ session.waiter_name|default:'' }}"
                                 @click="notifyWaiter('{{ session.id }}', $el.dataset.username)"
                                 class="inline-flex items-center gap-1.5 text-xs font-medium text-white bg-sky-500 hover:bg-sky-600 px-3 py-1.5 rounded-lg transition-colors">
                             <i class="fab fa-telegram-plane"></i>
@@ -426,13 +555,22 @@
                     {% endif %}
                 </div>
 
-                {% if session.status == 'verified' %}
-                    <div class="mt-auto pt-3">
-                        <button @click="openCancel('{{ session.id }}')"
+                {% if session.status == 'verified' and session.payment_status != 'paid' %}
+                    <div class="mt-auto pt-3 grid grid-cols-2 gap-2">
+                        <button type="button"
+                                @click="openPay('{{ session.id }}')"
+                                class="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border-2 border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:border-emerald-300 active:scale-95 text-xs font-bold transition-all"
+                                title="Mark this table as paid">
+                            <i class="fas fa-money-bill-wave text-[10px]"></i>
+                            <span>Mark Paid</span>
+                        </button>
+
+                        <button type="button"
+                                @click="openCancel('{{ session.id }}')"
                                 class="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border-2 border-red-200 text-red-600 hover:bg-red-50 hover:border-red-300 active:scale-95 text-xs font-bold transition-all"
                                 title="Cancel this table">
                             <i class="fas fa-ban text-[10px]"></i>
-                            <span>Cancel Table</span>
+                            <span>Cancel</span>
                         </button>
                     </div>
                 {% endif %}
@@ -445,31 +583,33 @@
                     <i class="fas fa-exclamation-triangle text-white text-xs"></i>
                 </div>
                 <div>
-                    <p class="text-[11px] font-extrabold text-red-800 uppercase tracking-wider">Cancelled with Orders</p>
-                    <p class="text-[10px] font-medium text-red-600 leading-snug mt-0.5">Table was cancelled after food was ordered. Check timeline.</p>
+                    <p class="text-[11px] font-extrabold text-red-800 uppercase tracking-wider">Session Cancelled</p>
+                    <p class="text-[10px] font-medium text-red-600 leading-snug mt-0.5">Cancelled by staff — always flagged for review. Check timeline.</p>
                 </div>
             </div>
             {% elif session.fraud_flag == 'SUSPICIOUS' %}
             <div class="mx-5 mb-4 bg-gradient-to-r from-amber-50 to-amber-50/50 border border-amber-200 rounded-xl p-3 flex items-start gap-2.5">
                 <div class="w-7 h-7 rounded-lg bg-amber-500 flex items-center justify-center flex-shrink-0 shadow-md shadow-amber-500/40">
-                    <i class="fas fa-clock text-white text-xs"></i>
+                    <i class="fas fa-hand-holding-dollar text-white text-xs"></i>
                 </div>
                 <div>
                     <p class="text-[11px] font-extrabold text-amber-800 uppercase tracking-wider">Manual Payment</p>
-                    <p class="text-[10px] font-medium text-amber-700 leading-snug mt-0.5">Payment recorded manually. Verify via CCTV.</p>
+                    <p class="text-[10px] font-medium text-amber-700 leading-snug mt-0.5">Cash/POS recorded manually. Verify via CCTV.</p>
                 </div>
             </div>
             {% endif %}
 
-            <!-- ===== FOOTER: Amount + Timeline ===== -->
+            <!-- ===== FOOTER ===== -->
             <div class="px-5 py-4 border-t border-gray-100 bg-gradient-to-b from-gray-50/60 to-white">
                 <div class="flex items-end justify-between gap-2">
                     <div class="flex-1 min-w-0">
                         <p class="text-[10px] font-bold text-gray-500 uppercase tracking-widest">
-                            {% if session.status == 'expired' %}
+                            {% if session.payment_status == 'paid' %}
                                 Total Collected
                             {% elif session.status == 'cancelled' and session.kitchen_value > 0 %}
                                 Total Uncollected
+                            {% elif session.status == 'cancelled' %}
+                                Cancelled (No Orders)
                             {% else %}
                                 Total Expected
                             {% endif %}
@@ -498,26 +638,27 @@
                 </div>
             </div>
 
-            <!-- Subtle footer -->
             <div class="px-5 py-2 border-t border-gray-100 text-[10px] font-mono font-medium text-gray-400 flex items-center gap-1 bg-white">
                 <i class="far fa-clock"></i>
                 <span>Session: {{ session.id }}</span>
             </div>
-
         </div>
+
         {% empty %}
         <div class="col-span-full bg-white rounded-2xl p-12 text-center shadow-sm border border-gray-100">
             <div class="w-16 h-16 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-4">
                 <i class="fas fa-check-circle text-emerald-500 text-2xl"></i>
             </div>
-            <p class="text-sm font-bold text-gray-600">No sessions monitored today</p>
-            <p class="text-xs font-medium text-gray-400 mt-1">When tables are opened, they will appear here.</p>
+            <p class="text-sm font-bold text-gray-600">No {{ status_filter }} sessions</p>
+            <p class="text-xs font-medium text-gray-400 mt-1">
+                {% if status_filter == 'unpaid' %}All tables have been paid or cancelled. Try the Paid or Cancelled tab.
+                {% elif status_filter == 'paid' %}No paid sessions today yet.{% else %}No cancellations today. Good.{% endif %}
+            </p>
         </div>
         {% endfor %}
-
     </div>
 
-    <!-- ==================== CCTV TIMELINE MODAL (ALL DEVICES) ==================== -->
+    <!-- ==================== CCTV TIMELINE MODAL ==================== -->
     <div x-show="modalOpen" x-cloak
          class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm overscroll-none"
          @click.self="closeModal()"
@@ -538,7 +679,7 @@
             <template x-if="modalSession">
                 <div class="flex flex-col min-h-0 flex-1">
 
-                    <!-- Modal Header -->
+                    <!-- Header -->
                     <div class="flex items-center justify-between gap-3 px-4 sm:px-6 py-4 sm:py-5 border-b border-gray-100 bg-gradient-to-r from-slate-900 to-slate-700 text-white flex-shrink-0">
                         <div class="flex items-center gap-3 min-w-0">
                             <div class="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-white/10 flex items-center justify-center ring-2 ring-white/20 flex-shrink-0">
@@ -563,51 +704,42 @@
                         </button>
                     </div>
 
-                    <!-- Modal Summary Strip -->
+                    <!-- Summary Strip -->
                     <div class="px-4 sm:px-6 py-3 sm:py-4 bg-gray-50 border-b border-gray-100 flex flex-wrap items-end justify-between gap-3 sm:gap-4 flex-shrink-0">
                         <div class="min-w-0">
                             <p class="text-[10px] font-bold text-gray-500 uppercase tracking-widest">
-                                <template x-if="modalSession.status === 'expired'"><span>Total Collected</span></template>
+                                <template x-if="modalSession.payment_status === 'paid'"><span>Total Collected</span></template>
                                 <template x-if="modalSession.status === 'cancelled' && Number(modalSession.kitchen_value) > 0"><span>Total Uncollected</span></template>
-                                <template x-if="modalSession.status !== 'expired' && !(modalSession.status === 'cancelled' && Number(modalSession.kitchen_value) > 0)"><span>Total Expected</span></template>
+                                <template x-if="modalSession.status === 'cancelled' && Number(modalSession.kitchen_value) === 0"><span>Cancelled (No Orders)</span></template>
+                                <template x-if="modalSession.payment_status !== 'paid' && modalSession.status !== 'cancelled'"><span>Total Expected</span></template>
                             </p>
                             <p class="text-2xl sm:text-3xl audit-italic text-gray-900 leading-none mt-1">₦<span x-text="formatMoney(modalSession.amount)"></span></p>
-                            <template x-if="modalSession.kitchen_value && Number(modalSession.kitchen_value) !== Number(modalSession.amount)">
-                                <div class="mt-2 space-y-0.5">
-                                    <p class="text-[10px] font-medium text-gray-500 flex items-center gap-1">
-                                        <i class="fas fa-utensils text-gray-400 w-3"></i>
-                                        Food Subtotal: ₦<span x-text="formatMoney(modalSession.kitchen_value)"></span>
-                                    </p>
-                                    <p class="text-[10px] font-medium text-gray-500 flex items-center gap-1">
-                                        <i class="fas fa-percent text-gray-400 w-3"></i>
-                                        VAT &amp; Service Fee: ₦<span x-text="formatMoney(modalSession.vat_service_fee)"></span>
-                                    </p>
-                                </div>
-                            </template>
                         </div>
 
-                        <div class="flex items-center gap-2">
+                        <div class="flex items-center gap-2 flex-wrap">
                             <template x-if="modalSession.status === 'cancelled'">
                                 <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-red-700 bg-red-50 px-2.5 py-1 rounded-full border border-red-100">
                                     <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> CANCELLED
                                 </span>
                             </template>
-                            <template x-if="modalSession.status === 'expired'">
+                            <template x-if="modalSession.payment_status === 'paid'">
                                 <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100">
                                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> PAID
                                 </span>
                             </template>
-                            <template x-if="modalSession.status !== 'cancelled' && modalSession.status !== 'expired'">
-                                <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-blue-700 bg-blue-50 px-2.5 py-1 rounded-full border border-blue-100">
-                                    <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"></span> ACTIVE
+                            <template x-if="modalSession.payment_status !== 'paid' && modalSession.status !== 'cancelled'">
+                                <span class="inline-flex items-center gap-1.5 text-[10px] font-bold text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-100">
+                                    <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span> UNPAID
                                 </span>
                             </template>
                         </div>
                     </div>
 
-                    <!-- Modal CCTV Timeline -->
+                    <!-- CCTV Timeline -->
                     <div class="px-4 sm:px-6 py-4 sm:py-5 bg-gray-50 audit-cctv-grid overflow-y-auto flex-1 min-h-0 overscroll-contain">
-                        <div class="flex items-center justify-between mb-4">
+
+                        <!-- Timeline Header -->
+                        <div class="flex items-center justify-between mb-5 flex-wrap gap-2">
                             <div class="flex items-center gap-2">
                                 <span class="relative flex h-2.5 w-2.5">
                                     <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
@@ -615,33 +747,98 @@
                                 </span>
                                 <span class="text-[10px] font-extrabold text-gray-700 uppercase tracking-widest">CCTV Timeline</span>
                             </div>
-                            <span class="text-[10px] font-mono font-bold text-red-600 bg-white px-2 py-0.5 rounded border border-red-200">● REC</span>
+
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                                <span class="text-[10px] font-bold text-gray-600 bg-white px-2 py-0.5 rounded border border-gray-200">
+                                    <i class="fas fa-list-ul mr-1 text-[9px]"></i>
+                                    <span x-text="(modalSession.timeline || []).length"></span> events
+                                </span>
+                                <template x-if="(modalSession.timeline || []).filter(e => e.is_alert).length > 0">
+                                    <span class="text-[10px] font-bold text-red-700 bg-red-50 px-2 py-0.5 rounded border border-red-200">
+                                        <i class="fas fa-triangle-exclamation mr-1 text-[9px]"></i>
+                                        <span x-text="(modalSession.timeline || []).filter(e => e.is_alert).length"></span> alerts
+                                    </span>
+                                </template>
+                                <span class="text-[10px] font-bold text-gray-600 bg-white px-2 py-0.5 rounded border border-gray-200">
+                                    <i class="far fa-hourglass-half mr-1 text-[9px]"></i>
+                                    <span x-text="sessionDuration(modalSession.opened_at, modalSession.closed_at, modalSession.payment_status, modalSession.status)"></span>
+                                </span>
+                                <span class="text-[10px] font-mono font-bold text-red-600 bg-white px-2 py-0.5 rounded border border-red-200">● REC</span>
+                            </div>
                         </div>
 
-                        <div class="relative border-l-2 border-gray-200 ml-2 space-y-4 sm:space-y-5 pb-2">
-                            <template x-for="(event, index) in (modalSession.timeline || [])" :key="index">
-                                <div class="relative pl-5">
-                                    <div class="absolute -left-[6px] top-1 w-2.5 h-2.5 rounded-full border-2 border-white shadow"
-                                         :class="event.is_alert ? 'bg-red-500 ring-4 ring-red-100' : 'bg-gray-400'"></div>
+                        <!-- Timeline Events -->
+                        <div class="relative">
+                            <!-- Vertical spine -->
+                            <div class="absolute left-[11px] top-0 bottom-0 w-0.5 bg-gradient-to-b from-gray-300 via-gray-200 to-transparent"></div>
 
-                                    <div class="flex items-center flex-wrap gap-2 mb-0.5">
-                                        <span class="text-[10px] font-mono font-bold text-gray-600 bg-white px-1.5 py-0.5 rounded border border-gray-200"
-                                              x-text="formatTime(event.time)"></span>
-                                        <span class="text-xs font-bold"
-                                              :class="event.is_alert ? 'text-red-600' : 'text-gray-900'"
-                                              x-text="event.icon + ' ' + event.title"></span>
+                            <div class="space-y-3">
+                                <template x-for="(event, index) in (modalSession.timeline || [])" :key="index">
+
+                                    <div class="relative audit-event" :style="`animation-delay: ${index * 40}ms;`">
+
+                                        <!-- Time delta separator -->
+                                        <template x-if="index > 0 && formatDuration(event.time, modalSession.timeline[index - 1].time)">
+                                            <div class="flex items-center gap-2 mb-2 ml-1">
+                                                <span class="w-6 h-px bg-gray-300"></span>
+                                                <span class="text-[9px] font-mono font-bold text-gray-400 uppercase tracking-wider"
+                                                      x-text="formatDuration(event.time, modalSession.timeline[index - 1].time)"></span>
+                                                <span class="flex-1 h-px bg-gray-200"></span>
+                                            </div>
+                                        </template>
+
+                                        <div class="flex items-start gap-3">
+
+                                            <!-- Timeline dot -->
+                                            <div class="relative flex-shrink-0 mt-1.5">
+                                                <div class="w-6 h-6 rounded-full flex items-center justify-center text-[11px] transition-transform"
+                                                     :class="event.is_alert
+                                                        ? 'bg-red-500 ring-4 ring-red-100 shadow-md shadow-red-500/40'
+                                                        : 'bg-white border-2 border-gray-200 shadow-sm'">
+                                                    <span x-show="event.is_alert" class="text-white text-[10px] font-bold">!</span>
+                                                    <span x-show="!event.is_alert" class="w-1.5 h-1.5 rounded-full bg-gray-400"></span>
+                                                </div>
+                                            </div>
+
+                                            <!-- Event card -->
+                                            <div class="flex-1 min-w-0 rounded-xl border p-3 transition-all hover:shadow-md"
+                                                 :class="event.is_alert
+                                                    ? 'bg-gradient-to-br from-red-50 to-white border-red-200 hover:border-red-300'
+                                                    : 'bg-white border-gray-100 hover:border-gray-200'">
+
+                                                <div class="flex items-start justify-between gap-2 mb-1">
+                                                    <div class="flex items-center gap-2 min-w-0">
+                                                        <span class="text-base leading-none flex-shrink-0" x-text="event.icon"></span>
+                                                        <span class="text-xs font-bold truncate"
+                                                              :class="event.is_alert ? 'text-red-700' : 'text-gray-900'"
+                                                              x-text="event.title"></span>
+                                                    </div>
+                                                    <span class="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded flex-shrink-0"
+                                                          :class="event.is_alert
+                                                             ? 'text-red-600 bg-red-100'
+                                                             : 'text-gray-500 bg-gray-100'"
+                                                          x-text="formatTime(event.time)"></span>
+                                                </div>
+
+                                                <p class="text-[11px] leading-snug"
+                                                   :class="event.is_alert ? 'text-red-600 font-medium' : 'text-gray-600'"
+                                                   x-text="event.description"></p>
+                                            </div>
+                                        </div>
                                     </div>
-                                    <p class="text-[11px] font-medium text-gray-600 leading-snug" x-text="event.description"></p>
-                                </div>
-                            </template>
+                                </template>
 
-                            <template x-if="!modalSession.timeline || modalSession.timeline.length === 0">
-                                <p class="text-xs text-gray-500 pl-5">No timeline events recorded.</p>
-                            </template>
+                                <template x-if="!modalSession.timeline || modalSession.timeline.length === 0">
+                                    <div class="text-center py-6">
+                                        <i class="fas fa-inbox text-gray-300 text-2xl mb-2"></i>
+                                        <p class="text-xs text-gray-500">No timeline events recorded.</p>
+                                    </div>
+                                </template>
+                            </div>
                         </div>
                     </div>
 
-                    <!-- Modal Footer -->
+                    <!-- Footer -->
                     <div class="px-4 sm:px-6 py-3 bg-white border-t border-gray-100 flex items-center justify-between gap-3 flex-shrink-0">
                         <span class="text-[10px] font-mono font-medium text-gray-400 flex items-center gap-1 truncate">
                             <i class="far fa-clock"></i>
@@ -660,7 +857,6 @@
                             </button>
                         </div>
                     </div>
-
                 </div>
             </template>
         </div>
@@ -685,10 +881,8 @@
              x-transition:leave-end="opacity-0 scale-90 translate-y-4">
 
             <template x-if="cancelSession">
-                <!-- 👇 ONE single wrapper div so Alpine x-if has a valid single root -->
                 <div class="flex flex-col min-h-0 flex-1">
 
-                    <!-- SUCCESS STATE -->
                     <template x-if="cancelSuccess">
                         <div class="p-8 text-center">
                             <div class="w-20 h-20 rounded-full bg-emerald-50 flex items-center justify-center mx-auto mb-5 relative">
@@ -700,11 +894,9 @@
                         </div>
                     </template>
 
-                    <!-- FORM STATE -->
                     <template x-if="!cancelSuccess">
                         <div class="flex flex-col min-h-0 flex-1">
 
-                            <!-- HEADER -->
                             <div class="flex items-start justify-between gap-3 px-5 sm:px-6 py-5 border-b border-gray-100 bg-gradient-to-r from-rose-600 to-red-700 text-white flex-shrink-0">
                                 <div class="flex items-center gap-3 min-w-0">
                                     <div class="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center ring-2 ring-white/30 flex-shrink-0">
@@ -727,10 +919,8 @@
                                 </button>
                             </div>
 
-                            <!-- BODY -->
                             <div class="px-5 sm:px-6 py-5 space-y-4 overflow-y-auto flex-1 min-h-0 overscroll-contain">
 
-                                <!-- CONSEQUENCE PANEL -->
                                 <template x-if="Number(cancelSession.kitchen_value) > 0">
                                     <div class="relative bg-gradient-to-br from-red-50 to-rose-50 border-2 border-red-200 rounded-2xl p-4 flex items-start gap-3 overflow-hidden">
                                         <div class="absolute -right-8 -top-8 w-24 h-24 bg-red-200/40 rounded-full blur-2xl pointer-events-none"></div>
@@ -742,29 +932,28 @@
                                                 This table has orders worth ₦<span x-text="formatMoney(cancelSession.kitchen_value)"></span>
                                             </p>
                                             <p class="text-[11px] font-medium text-red-700 leading-snug mt-1">
-                                                Cancelling now will be flagged as <span class="font-bold">SUSPICIOUS</span> and permanently recorded in the audit trail. The owner may review this on CCTV.
+                                                Cancelling now will be permanently recorded as <span class="font-bold">CRITICAL</span> in the audit trail. The owner will see it on CCTV.
                                             </p>
                                         </div>
                                     </div>
                                 </template>
 
                                 <template x-if="Number(cancelSession.kitchen_value) === 0">
-                                    <div class="bg-emerald-50 border-2 border-emerald-200 rounded-2xl p-4 flex items-start gap-3">
-                                        <div class="w-10 h-10 rounded-xl bg-emerald-500 flex items-center justify-center flex-shrink-0 shadow-lg shadow-emerald-500/40">
-                                            <i class="fas fa-check-circle text-white"></i>
+                                    <div class="bg-amber-50 border-2 border-amber-200 rounded-2xl p-4 flex items-start gap-3">
+                                        <div class="w-10 h-10 rounded-xl bg-amber-500 flex items-center justify-center flex-shrink-0 shadow-lg shadow-amber-500/40">
+                                            <i class="fas fa-info-circle text-white"></i>
                                         </div>
                                         <div class="flex-1 min-w-0">
-                                            <p class="text-sm font-extrabold text-emerald-800 leading-tight">
+                                            <p class="text-sm font-extrabold text-amber-800 leading-tight">
                                                 No orders on this table yet
                                             </p>
-                                            <p class="text-[11px] font-medium text-emerald-700 leading-snug mt-1">
-                                                Cancelling just closes the table so the waiter can open it again — nothing is flagged.
+                                            <p class="text-[11px] font-medium text-amber-700 leading-snug mt-1">
+                                                All cancellations are flagged for audit review regardless of order value.
                                             </p>
                                         </div>
                                     </div>
                                 </template>
 
-                                <!-- REASON -->
                                 <div>
                                     <label for="cancel-reason-select" class="block text-xs font-extrabold text-gray-700 uppercase tracking-wider mb-1.5">
                                         Why are you cancelling? <span class="text-red-500">*</span>
@@ -783,7 +972,6 @@
                                     </div>
                                 </div>
 
-                                <!-- OPTIONAL NOTE (only when Other is chosen) -->
                                 <template x-if="cancelReason === 'Other'">
                                     <div>
                                         <label class="block text-xs font-extrabold text-gray-700 uppercase tracking-wider mb-1.5">
@@ -797,7 +985,6 @@
                                     </div>
                                 </template>
 
-                                <!-- ERROR -->
                                 <template x-if="cancelError">
                                     <div class="bg-red-50 border border-red-200 rounded-xl p-3 flex items-start gap-2.5">
                                         <i class="fas fa-circle-exclamation text-red-500 mt-0.5"></i>
@@ -805,16 +992,14 @@
                                     </div>
                                 </template>
 
-                                <!-- PERMANENCE NOTE -->
                                 <p class="text-[11px] font-medium text-gray-500 leading-relaxed flex items-start gap-2">
                                     <i class="fas fa-lock text-gray-400 text-[10px] mt-1"></i>
                                     <span>
-                                        This action is <span class="font-bold text-gray-700">permanent</span>. Cancelled tables cannot be reopened — but the waiter can simply open a fresh table if needed.
+                                        This action is <span class="font-bold text-gray-700">permanent</span>. Cancelled tables cannot be reopened — the waiter can open a fresh table if needed.
                                     </span>
                                 </p>
                             </div>
 
-                            <!-- FOOTER -->
                             <div class="px-5 sm:px-6 py-4 bg-gray-50 border-t border-gray-100 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2 flex-shrink-0">
                                 <span class="text-[10px] font-mono font-medium text-gray-400 flex items-center gap-1 truncate">
                                     <i class="far fa-clock"></i>
@@ -848,10 +1033,142 @@
                                     </button>
                                 </div>
                             </div>
+                        </div>
+                    </template>
+                </div>
+            </template>
+        </div>
+    </div>
 
+    <!-- ==================== MARK PAID MODAL ==================== -->
+    <div x-show="payOpen" x-cloak
+        class="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-md overscroll-none"
+        @click.self="closePay()"
+        @keydown.escape.window="closePay()"
+        x-transition.opacity>
+
+        <div class="relative bg-white w-full max-w-md rounded-2xl shadow-2xl border border-gray-100 overflow-hidden flex flex-col"
+            x-show="payOpen"
+            x-transition:enter="transition ease-out duration-200"
+            x-transition:enter-start="opacity-0 scale-90 translate-y-4"
+            x-transition:enter-end="opacity-100 scale-100 translate-y-0"
+            x-transition:leave="transition ease-in duration-150"
+            x-transition:leave-start="opacity-100 scale-100 translate-y-0"
+            x-transition:leave-end="opacity-0 scale-90 translate-y-4">
+
+            <template x-if="paySession">
+                <div class="flex flex-col">
+
+                    <template x-if="paySuccess">
+                        <div class="p-8 text-center">
+                            <div class="w-20 h-20 rounded-full bg-emerald-50 flex items-center justify-center mx-auto mb-5 relative">
+                                <div class="absolute inset-0 rounded-full bg-emerald-100 animate-ping opacity-40"></div>
+                                <i class="fas fa-check-circle text-4xl text-emerald-500 relative"></i>
+                            </div>
+                            <h3 class="text-xl font-extrabold text-gray-900">Payment Recorded</h3>
+                            <p class="text-sm text-gray-500 mt-2">Refreshing the audit dashboard…</p>
                         </div>
                     </template>
 
+                    <template x-if="!paySuccess">
+                        <div>
+                            <div class="flex items-start justify-between gap-3 px-5 py-5 border-b border-gray-100 bg-gradient-to-r from-emerald-600 to-emerald-700 text-white">
+                                <div class="flex items-center gap-3">
+                                    <div class="w-11 h-11 rounded-xl bg-white/15 flex items-center justify-center ring-2 ring-white/30">
+                                        <i class="fas fa-money-bill-wave text-white"></i>
+                                    </div>
+                                    <div>
+                                        <p class="text-[10px] font-bold uppercase tracking-widest text-emerald-100">Manager / Owner Override</p>
+                                        <h2 class="text-xl audit-italic text-white leading-tight">
+                                            Mark Table <span x-text="paySession.table_number"></span> Paid
+                                        </h2>
+                                    </div>
+                                </div>
+                                <button @click="closePay()" :disabled="payLoading"
+                                        class="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white disabled:opacity-50">
+                                    <i class="fas fa-times"></i>
+                                </button>
+                            </div>
+
+                            <div class="px-5 py-5 space-y-4">
+                                <div class="bg-gray-50 border border-gray-200 rounded-xl p-3 text-xs space-y-1">
+                                    <div class="flex justify-between">
+                                        <span class="text-gray-500">Waiter</span>
+                                        <span class="font-bold text-gray-900" x-text="paySession.waiter_name"></span>
+                                    </div>
+                                    <div class="flex justify-between">
+                                        <span class="text-gray-500">Amount to collect</span>
+                                        <span class="font-bold text-gray-900">₦<span x-text="formatMoney(paySession.amount)"></span></span>
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <label class="block text-xs font-extrabold text-gray-700 uppercase tracking-wider mb-2">
+                                        Payment method <span class="text-red-500">*</span>
+                                    </label>
+                                    <div class="grid grid-cols-2 gap-2">
+                                        <button type="button"
+                                                @click="payMethod = 'cash'"
+                                                :class="payMethod === 'cash'
+                                                    ? 'border-emerald-500 bg-emerald-50 text-emerald-800 ring-4 ring-emerald-100'
+                                                    : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'"
+                                                class="px-4 py-3 rounded-xl border-2 text-sm font-bold transition-all flex items-center justify-center gap-2">
+                                            <i class="fas fa-money-bill-wave"></i>
+                                            Cash
+                                        </button>
+
+                                        <button type="button"
+                                                @click="payMethod = 'pos'"
+                                                :class="payMethod === 'pos'
+                                                    ? 'border-blue-500 bg-blue-50 text-blue-800 ring-4 ring-blue-100'
+                                                    : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'"
+                                                class="px-4 py-3 rounded-xl border-2 text-sm font-bold transition-all flex items-center justify-center gap-2">
+                                            <i class="fas fa-credit-card"></i>
+                                            POS
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <template x-if="payError">
+                                    <div class="bg-red-50 border border-red-200 rounded-xl p-3 flex items-start gap-2.5">
+                                        <i class="fas fa-circle-exclamation text-red-500 mt-0.5"></i>
+                                        <p class="text-xs font-semibold text-red-700" x-text="payError"></p>
+                                    </div>
+                                </template>
+
+                                <p class="text-[11px] font-medium text-gray-500">
+                                    This will mark the table as <span class="font-bold text-gray-700">PAID</span> and record a manual payment in the audit trail. It will be flagged as <span class="font-bold text-amber-700">SUSPICIOUS</span> for CCTV verification.
+                                </p>
+                            </div>
+
+                            <div class="px-5 py-4 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-2">
+                                <button type="button"
+                                        @click="closePay()"
+                                        :disabled="payLoading"
+                                        class="px-4 py-2.5 rounded-xl bg-white border-2 border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-bold disabled:opacity-50">
+                                    Cancel
+                                </button>
+
+                                <button type="button"
+                                        @click="confirmPay()"
+                                        :disabled="!payMethod || payLoading"
+                                        class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-lg shadow-emerald-500/30 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed">
+                                    <template x-if="!payLoading">
+                                        <span class="flex items-center gap-2">
+                                            <i class="fas fa-check"></i>
+                                            Confirm Payment
+                                        </span>
+                                    </template>
+                                    <template x-if="payLoading">
+                                        <span class="flex items-center gap-2">
+                                            <i class="fas fa-spinner fa-pulse"></i>
+                                            Saving…
+                                        </span>
+                                    </template>
+                                </button>
+                            </div>
+                        </div>
+                    </template>
                 </div>
             </template>
         </div>

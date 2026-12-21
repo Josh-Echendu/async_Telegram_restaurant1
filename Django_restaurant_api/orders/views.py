@@ -135,6 +135,8 @@ class CategoryListApiView(ListAPIView):
                 session_id=session_id,
                 restaurant=restaurant,
                 status='verified',
+                participants__status='accepted',
+
             ).only('session_id').first()
 
             if not session:
@@ -203,6 +205,7 @@ class CategoryProductsApiView(ListAPIView):
                 session_id=session_id,
                 restaurant__rid=restaurant_id,
                 status='verified',
+                participants__status='accepted',
             ).only('session_id').first()
 
             if not session:

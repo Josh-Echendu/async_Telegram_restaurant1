@@ -92,6 +92,8 @@ class TelegramWhatsappAuthentication(BaseAuthentication):
                     status='verified',
                     session_id=session_id,
                     restaurant=restaurant,
+                    participants__status='accepted',
+
                 ).select_related('user', 'restaurant').first()
 
                 if not session:
@@ -131,6 +133,8 @@ class TelegramWhatsappAuthentication(BaseAuthentication):
                     status='verified',
                     session_id=session_id,
                     restaurant=restaurant,
+                    participants__status='accepted',
+
                 ).select_related('user', 'restaurant').first()
 
                 if not session:

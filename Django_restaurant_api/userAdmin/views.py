@@ -17,6 +17,8 @@ import redis
 from django.urls import reverse
 from django.conf import settings
 import requests
+from telegram import Bot
+from telegram.error import TelegramError
 from orders.models import KITCHEN_STATUS_CHOICES, OrderBatch, Product, OrderBatchItem, Category, CheckoutSession
 from userAuths.models import InviteStaff, TelegramUser, AdminUser
 from .forms import AddProductForm, AddCategoryForm
@@ -1488,7 +1490,7 @@ def cancel_dine_in_session(request):
             "waiter_username": dine_session.waiter_username,
             "checkout_session_id": checkout_session.session_id,
             "total_orders_value": float(total_ordered_value),
-            "order_batches": batches_snapshot,
+            "order_batches": batches,
             "payment_method": None,
 
             # ─── Performer snapshot (frozen at action time) ───
@@ -1581,7 +1583,27 @@ def _build_table_timeline(dine_session):
         "is_alert": False,
     })
 
-    # ─── 2. Participants Joined ───
+    # ─── 2. Host verified (customer who opened the table session) ───
+    if dine_session.verified_at and dine_session.user:
+        host_user = dine_session.user
+        raw_username = (host_user.username or "").strip()
+        if raw_username.lower() == "none":
+            raw_username = ""
+        host_name = (
+            raw_username
+            or (host_user.first_name or "").strip()
+            or "Unknown Host"
+        )
+
+        events.append({
+            "time": dine_session.verified_at,
+            "title": f"{host_name} opened table",
+            "description": "Host verified the table session",
+            "icon": "👑",
+            "is_alert": False,
+        })
+
+    # ─── 3. Participants (status-aware) ───
     for participant in dine_session.participants.all():
         user = participant.user
 
@@ -1598,13 +1620,41 @@ def _build_table_timeline(dine_session):
                 or "Unknown User"
             )
 
-        events.append({
-            "time": participant.requested_at,
-            "title": f"{username} joined",
-            "description": "Participant connected to table",
-            "icon": "👥",
-            "is_alert": False,
-        })
+        if participant.status == 'pending':
+            events.append({
+                "time": participant.requested_at,
+                "title": f"{username} requested to join",
+                "description": "Awaiting host approval",
+                "icon": "📩",
+                "is_alert": False,
+            })
+
+        elif participant.status == 'accepted':
+            events.append({
+                "time": participant.resolved_at or participant.requested_at,
+                "title": f"{username} joined",
+                "description": "Participant connected to table",
+                "icon": "👥",
+                "is_alert": False,
+            })
+
+        elif participant.status == 'declined':
+            events.append({
+                "time": participant.resolved_at or participant.requested_at,
+                "title": f"{username} was declined",
+                "description": "Host declined the join request",
+                "icon": "❌",
+                "is_alert": False,
+            })
+
+        elif participant.status == 'removed':
+            events.append({
+                "time": participant.removed_at or participant.requested_at,
+                "title": f"{username} was removed",
+                "description": "Removed from the table after joining",
+                "icon": "🚪",
+                "is_alert": False,
+            })
 
     # ─── 3. Orders & financial breakdown ───
     checkout = getattr(dine_session, 'checkout_session', None)
@@ -1633,11 +1683,15 @@ def _build_table_timeline(dine_session):
             vat_amount = amounts['vat']
             bank_fee = amounts['transfer_fee']
 
-        # ─── 4. Webhook payment received ───
-        if checkout.paid_at:
+        # ─── 4. Transfer payment received (webhook / re-query / cron) ───
+        # Manual cash/POS payments are recorded via AuditLog — skip this
+        # event for those, otherwise the timeline shows two payment events
+        # for the same table (one "Transfer Payment Received" + one
+        # "Marked as Paid (CASH)").
+        if checkout.paid_at and checkout.transaction_type == 'transfer':
             events.append({
                 "time": checkout.paid_at,
-                "title": "Webhook Payment Received",
+                "title": "Transfer Payment Received",
                 "description": (
                     f"Method: {checkout.get_transaction_type_display() or 'Transfer'} | "
                     f"₦{financial_total:,.2f}"
@@ -1648,27 +1702,23 @@ def _build_table_timeline(dine_session):
 
     # ─── 5. Audit logs ───
     for log in dine_session.audit_logs.all():
-        is_alert = (log.action == 'CANCELLED' and kitchen_total > 0)
-
         snapshot = log.snapshot_data or {}
         performer_type = snapshot.get('performed_by_type')
         snapshot_name = snapshot.get('performed_by_name') or ""
         snapshot_role_display = snapshot.get('performed_by_role_display') or ""
+        snapshot_payment_method = snapshot.get('payment_method') or ""
+        is_manager_override = snapshot.get('is_manager_override', False)
 
+        # ─── Resolve performer (snapshot first, legacy fallback) ───
         performer_name = "System"
         role_suffix = ""
 
         if performer_type == 'telegram_waiter':
-
-            # Waiter path — everything comes from the frozen snapshot.
-            # No DB lookup, no membership query.
             performer_name = snapshot_name or "Unknown Waiter"
             if snapshot_role_display:
                 role_suffix = f" ({snapshot_role_display})"
 
         elif performer_type == 'admin_user':
-
-            # Manager/owner path — also fully from the snapshot.
             performer_name = snapshot_name or "Unknown Admin"
             if snapshot_role_display:
                 role_suffix = f" ({snapshot_role_display})"
@@ -1691,11 +1741,56 @@ def _build_table_timeline(dine_session):
             if membership:
                 role_suffix = f" ({membership.get_role_display()})"
 
+        # ─── Action-specific rendering ───
+        action = log.action
+        is_alert = False
+        icon = "🚨"
+        title = log.get_action_display()
+
+        if action == 'CANCELLED':
+            # Per business rule: every cancellation is suspicious,
+            # regardless of whether food was ordered.
+            is_alert = True
+            icon = "🚫"
+            title = "Session Cancelled"
+
+        elif action == 'MANUAL_PAID':
+            # Manual cash/POS close is always suspicious — it bypasses the
+            # transfer flow, so the owner should be able to see it at a glance.
+            is_alert = True
+
+            method_label = (
+                snapshot_payment_method.upper()
+                if snapshot_payment_method
+                else "CASH/POS"
+            )
+
+            if is_manager_override:
+                title = f"Manager Override — Marked as Paid ({method_label})"
+                icon = "💳"
+            else:
+                title = f"Marked as Paid ({method_label})"
+                icon = "💰"
+
+        elif action == 'TABLE_CHANGED':
+            title = "Table Number Changed"
+            icon = "🔄"
+
+        # ─── Description parts ───
         parts = [f"By {performer_name}{role_suffix}"]
-        if log.reason:
+
+        if action == 'MANUAL_PAID':
+            parts.append(f"Amount: ₦{financial_total:,.2f}")
+            if snapshot_payment_method:
+                parts.append(f"Method: {snapshot_payment_method.upper()}")
+
+        if log.reason and action == 'CANCELLED':
+            # Cancellation reason is user-provided context — always show.
+            # For MANUAL_PAID, the reason is auto-generated and already
+            # captured by the method + performer fields above.
             parts.append(f"Reason: {log.reason}")
 
-        if is_alert:
+        if action == 'CANCELLED' and kitchen_total > 0:
             charges = abs(financial_total - kitchen_total)
             parts.append(
                 f"Uncollected: ₦{financial_total:,.2f} "
@@ -1704,9 +1799,9 @@ def _build_table_timeline(dine_session):
 
         events.append({
             "time": log.created_at,
-            "title": f"{log.get_action_display()}",
+            "title": title,
             "description": " | ".join(parts),
-            "icon": "🚨",
+            "icon": icon,
             "is_alert": is_alert,
         })
 
@@ -1718,7 +1813,6 @@ def _build_table_timeline(dine_session):
         "bank_fee": bank_fee,
         "total": financial_total,
     }
-
 
     
 # @admin_required
@@ -1839,7 +1933,9 @@ def _build_table_timeline(dine_session):
 # ).count()
 
 
-from django.db.models import BooleanField, Case, Exists, OuterRef, Value, When
+from django.db.models import (
+    BooleanField, Case, Count, Exists, OuterRef, Q, Sum, Value, When,
+)
 
 @admin_required
 def audit_dashboard_view(request):
@@ -1847,19 +1943,16 @@ def audit_dashboard_view(request):
     restaurant = membership.restaurant
     today = timezone.now().date()
 
-    # ─── 2. KPI AGGREGATIONS ───
+    # ─── KPI AGGREGATIONS (unchanged) ───
     base_batch_query = OrderBatch.objects.filter(
         restaurant=restaurant,
         date_created__date=today,
         checkout_session__payment_status='paid'
     )
-
     total_revenue = base_batch_query.aggregate(Sum('total_price'))['total_price__sum'] or 0
-
     total_cash_pos = base_batch_query.filter(
         checkout_session__transaction_type__in=['cash', 'pos']
     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
-
     total_transfer = base_batch_query.filter(
         checkout_session__transaction_type='transfer'
     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
@@ -1869,10 +1962,10 @@ def audit_dashboard_view(request):
         action='MANUAL_PAID',
     )
 
-    # ─── 3. SESSIONS & FRAUD DETECTION ───
-    dine_sessions_today = DineInOTPSession.objects.filter(
+    # ─── BASE QUERYSET (used for counts + filtered views) ───
+    base_sessions = DineInOTPSession.objects.filter(
         restaurant=restaurant,
-        created_at__date=today,
+        # created_at__date=today,
     ).exclude(
         status='pending',
     ).select_related(
@@ -1885,34 +1978,53 @@ def audit_dashboard_view(request):
         'audit_logs__performed_by',
         'audit_logs__performed_by__memberships',
         'checkout_session__session_batches',
-        'checkout_session__session_batches__telegram_user'
+        'checkout_session__session_batches__telegram_user',
     ).annotate(
         is_suspicious=Case(
             When(Q(status='cancelled') | Exists(manual_paid_logs), then=Value(True)),
             default=Value(False),
-            output_fields=BooleanField()
+            output_fields=BooleanField(),
         )
     ).order_by('-id')
 
-    # Count suspicious sessions across the full day (before tab filter)
-    suspicious_count = dine_sessions_today.filter(is_suspicious=True).count()
+    # ─── COUNTS (one query, used for KPI + tab badges) ───
+    counts = base_sessions.aggregate(
+        paid=Count('id', filter=Q(checkout_session__payment_status='paid')),
+        cancelled=Count('id', filter=Q(status='cancelled')),
+        unpaid=Count(
+            'id',
+            filter=(
+                Q(checkout_session__payment_status='unpaid')
+                | Q(checkout_session__isnull=True)
+            ) & ~Q(status='cancelled'),
+        ),
+        suspicious=Count('id', filter=Q(is_suspicious=True)),
+    )
 
-    status = (request.GET.get('status') or "").lower()
+    bucket_counts = {
+        "paid": counts['paid'],
+        "unpaid": counts['unpaid'],
+        "cancelled": counts['cancelled'],
+    }
+    suspicious_count = counts['suspicious']
+
+    # ─── TAB FILTER (default: unpaid — the actionable tab) ───
+    status = (request.GET.get('status') or 'unpaid').lower()
+
     if status == 'paid':
-        dine_sessions_today = dine_sessions_today.filter(
+        dine_sessions_today = base_sessions.filter(
             checkout_session__payment_status='paid'
         )
-    elif status == 'unpaid':
-        dine_sessions_today = dine_sessions_today.filter(
-            checkout_session__payment_status='unpaid'
-        ).exclude(
-            status='cancelled'
-        )
     elif status == 'cancelled':
-        dine_sessions_today = dine_sessions_today.filter(
-            status='cancelled'
-        )
+        dine_sessions_today = base_sessions.filter(status='cancelled')
+    else:
+        status = 'unpaid'
+        dine_sessions_today = base_sessions.filter(
+            Q(checkout_session__payment_status='unpaid')
+            | Q(checkout_session__isnull=True)
+        ).exclude(status='cancelled')
 
+    # ─── BUILD CARDS ───
     dine_sessions_data = []
 
     for dine_session in dine_sessions_today:
@@ -1923,13 +2035,11 @@ def audit_dashboard_view(request):
             if dine_session.status == 'cancelled':
                 fraud_flag = "CRITICAL"
             else:
-                # manually closed checkoutsession as paid
                 fraud_flag = "SUSPICIOUS"
 
         checkout = getattr(dine_session, 'checkout_session', None)
-        checkout_session_id = checkout.session_id if checkout else None
+        payment_status = checkout.payment_status if checkout else 'unpaid'
 
-        transaction_type = checkout.transaction_type if checkout else None
         checkout_url = (
             reverse('useradmin:dine-in-order-details',
                     kwargs={'session_id': checkout.session_id})
@@ -1938,7 +2048,7 @@ def audit_dashboard_view(request):
 
         dine_sessions_data.append({
             "id": dine_session.session_id,
-            "checkout_session_id": checkout_session_id,
+            "checkout_session_id": checkout.session_id if checkout else None,
             "table_number": dine_session.table_number,
             "waiter_name": dine_session.waiter_username,
             "waiter_telegram_id": dine_session.waiter_telegram_id,
@@ -1946,21 +2056,16 @@ def audit_dashboard_view(request):
             "opened_at": dine_session.created_at,
             "closed_at": dine_session.closed_at,
             "status": dine_session.status,
+            "payment_status": payment_status,
             "amount": financials['total'],
             "kitchen_value": financials['food'],
             "vat_service_fee": financials['total'] - financials['food'],
 
-            "transaction_type": transaction_type,
+            "transaction_type": checkout.transaction_type if checkout else None,
             "checkout_url": checkout_url,
             "fraud_flag": fraud_flag,
             "timeline": timeline,
         })
-
-    # ─── 4. LEADERBOARD (placeholder) ───
-    leaderboard = [
-        {"name": "John Doe", "orders_count": 50, "shrinkage": 15, "unaccounted_value": 50000},
-        {"name": "Sarah Jane", "orders_count": 40, "shrinkage": 1, "unaccounted_value": 2000},
-    ]
 
     context = {
         "total_revenue": total_revenue,
@@ -1968,10 +2073,16 @@ def audit_dashboard_view(request):
         "total_transfer": total_transfer,
         "suspicious_count": suspicious_count,
         "sessions": dine_sessions_data,
-        "leaderboard": leaderboard,
+
+        # Tab state
+        "restaurant": restaurant,
+        "status_filter": status,
+        "bucket_counts": bucket_counts,
     }
 
     return render(request, 'useradmin/audit_dashboard2.html', context)
+
+
 
 @csrf_protect
 @require_POST

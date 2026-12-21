@@ -300,8 +300,10 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'en-us'
 
-TIME_ZONE = 'UTC'
+# TIME_ZONE = 'UTC'
 
+# settings.py
+TIME_ZONE = 'Africa/Lagos'
 USE_I18N = True
 
 USE_TZ = True

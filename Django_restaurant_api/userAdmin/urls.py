@@ -7,7 +7,7 @@ from .views import (change_order_status, categories, add_category, disconnect_te
                     metaoauthhandshake_api_view, update_account_settings,
                     update_business_settings, update_operations_settings, update_bank_settings,
                     update_bot_settings, toggle_shop_status, invite_manager, remove_manager, verify_bank_account, verify_bot_token, 
-                    billing_settings_view, cancel_dine_in_session, audit_dashboard_view, notify_waiter_view
+                    billing_settings_view, cancel_dine_in_session, audit_dashboard_view, notify_waiter_view, save_pos_cash_manager_override
                     
 )
 
@@ -62,7 +62,7 @@ urlpatterns = [
 
     path('cancel-session/', cancel_dine_in_session, name='cancel-dine-in-session'),
     path('audit/', audit_dashboard_view, name='audit-dashboard'),
-
+    path('audit/session/save-pos-cash/', save_pos_cash_manager_override, name='save-pos-cash-manager-override'),
 
     # meta callback
     path('api/v1/auth/meta-callback/', metaoauthhandshake_api_view, name='meta-callback'),
