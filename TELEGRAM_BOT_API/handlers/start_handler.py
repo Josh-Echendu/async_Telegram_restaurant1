@@ -1,15 +1,21 @@
-# handlers/start_handler.py - EXACT COPY FROM ORIGINAL FILE
+# handlers/start_handler.py
 import uuid
+from urllib.parse import urlencode
+
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    WebAppInfo,
+    ReplyKeyboardMarkup,
+)
 
 from TELEGRAM_BOT_API.core.config import *
 from TELEGRAM_BOT_API.utils.cart_utils import *
 from TELEGRAM_BOT_API.utils.kitchen_utils import *
 from TELEGRAM_BOT_API.core.config import _request_with_retry
 
-
-
 tg_user_data = {}
-
 
 
 async def handle_join_session(update, context, session_token):
@@ -22,17 +28,16 @@ async def handle_join_session(update, context, session_token):
         "user_id": update.effective_user.id,
         "session_token": session_token,
         "restaurant_id": restaurant_id,
-        "idempotency_key": idempotency_key
+        "idempotency_key": idempotency_key,
     }
 
     response, success = await _request_with_retry(
         method="POST",
         url="http://web:8000/restaurants/dine-in/request-join/",
         json=payload,
-        headers={"X-INTERNAL-API-KEY": INTERNAL_API_KEY}
+        headers={"X-INTERNAL-API-KEY": INTERNAL_API_KEY},
     )
 
-    # Network/5xx failure — recoverable
     if not success or response is None:
         return {"ok": False, "recoverable": True, "error": "Network error"}
 
@@ -41,62 +46,65 @@ async def handle_join_session(update, context, session_token):
     except Exception:
         data = {}
 
-    # Success
     if 200 <= response.status_code < 300:
         return {"ok": True, "data": data}
 
-    # 409 conflict (already requested/declined) — recoverable? Usually NOT
     if response.status_code == 409:
         return {"ok": False, "recoverable": False, "error": data.get("error", "Conflict")}
 
-    # 400 bad request — permanent
     if response.status_code == 400:
         return {"ok": False, "recoverable": False, "error": data.get("error", "Bad request")}
 
-    # Other 4xx — permanent
     if 400 <= response.status_code < 500:
-        return {"ok": False, "recoverable": False, "error": data.get("error", f"API returned {response.status_code}")}
+        return {
+            "ok": False,
+            "recoverable": False,
+            "error": data.get("error", f"API returned {response.status_code}"),
+        }
 
-    # Fallback
     return {"ok": False, "recoverable": True, "error": f"Unexpected status {response.status_code}"}
 
 
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    
     restaurant_data = await get_user_session(update.effective_chat.id)
     restaurant_id = restaurant_data.get('current_rid')
     restaurant_name = restaurant_data.get('restaurant_name')
-    image = restaurant_data.get('image') # Ensure your session has the image URL
-    print(f"Restaurant Data image: {image}")  # Debugging line
+    image = restaurant_data.get('image')
+
     business_type = (restaurant_data.get('business_type') or "").lower()
     vendor_type = (restaurant_data.get('vendor_type') or "").lower()
     service_mode = (restaurant_data.get('service_mode') or "").lower()
-    
+
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id
     first_name = update.effective_chat.first_name
     username = update.effective_user.username
-    
+
     # --- REGISTER USER ---
-    registration = await telegram_registration(telegram_id=user_id, first_name=first_name, username=username, restaurant_id=restaurant_id)
-    
+    registration = await telegram_registration(
+        telegram_id=user_id,
+        first_name=first_name,
+        username=username,
+        restaurant_id=restaurant_id,
+    )
+
     if not registration or not registration.get("ok"):
         if registration and not registration.get("recoverable"):
             logger.error(f"Registration failed permanently: {registration.get('error')}")
-            await update.message.reply_text(
-                f"❌ Network error, please Try again."
-            )
+            await update.message.reply_text("❌ Network error, please Try again.")
             return
         raise Exception("Registration temporarily failed, will retry")
 
-    # Get the payload after "start="
     payload = context.args[0] if context.args else None
-        
+    participant_uuid = None
+    is_join_flow = False
+
+    # --- HANDLE JOIN LINK ---
     if payload and payload.startswith("join_"):
+        is_join_flow = True
         session_token = payload.replace("join_", "")
         join_result = await handle_join_session(update, context, session_token)
-        
+
         if not join_result.get("ok"):
             if join_result.get("recoverable"):
                 raise Exception(f"Join failed: {join_result.get('error')}")
@@ -109,211 +117,181 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "The link may have expired, or the table is no longer active.\n\n"
                         "👉 Please ask the host to share a fresh link, or scan the QR code again."
                     ),
-                    parse_mode='HTML'
+                    parse_mode='HTML',
                 )
                 return
-        
+
+        join_data = join_result.get("data") or {}
+        participant_uuid = join_data.get("participant_uuid")
+
+        # Save session token
         await redis_client.set(
             f"user_session_token:{restaurant_id}:{user_id}",
             session_token,
-            ex=86400
+            ex=86400,
         )
 
-    # --- BUSINESS-SPECIFIC KEYBOARD ---
-    if business_type == "restaurant":
-        if service_mode == "delivery":
-            keyboard = [
-                ["🍽 Order Food", "📦 Track Order"],
-                ["📞 Contact Staff"]
-            ]
-        elif service_mode in ["dine_in", 'both']:
-            keyboard = [
-                ["🍽 Order Food", "📦 Track Order"],
-                ["📞 Contact Staff", "🛍️ Checkout/Pay"]
-            ]
-        else:
-            keyboard = [
-                ["🍽 Order Food", "📦 Track Order"],
-                ["📞 Contact Staff"]
-            ]
+        # Save participant_uuid so later /start clicks can also pass ?p=
+        if participant_uuid:
+            await redis_client.set(
+                f"user_participant_uuid:{restaurant_id}:{user_id}",
+                participant_uuid,
+                ex=86400,
+            )
 
-    elif business_type == "vendor":
-        if vendor_type == "goods":
-            keyboard = [
-                ["🛍️ Browse Products", "📦 Track Order"],
-                ["📞 Contact Staff"]
-            ]
-        elif vendor_type == "cooked_food":
-            keyboard = [
-                ["🍽 Order Food", "📦 Track Order"],
-                ["📞 Contact Staff"]
-            ]
-        else:
-            keyboard = [
-                ["🛍️ Browse Products", "📦 Track Order"],
-                ["📞 Contact Staff"]
-            ]
+    # --- CHECK EXISTING JOIN SESSION IN REDIS ---
+    has_join_session = await redis_client.get(f"user_session_token:{restaurant_id}:{user_id}")
+
+    if not participant_uuid and has_join_session:
+        p_bytes = await redis_client.get(f"user_participant_uuid:{restaurant_id}:{user_id}")
+        if p_bytes:
+            participant_uuid = p_bytes.decode()
+
+    # --- BUILD WEBAPP URL (former menu_keyboard approach) ---
+    if business_type == "vendor":
+        web_mode = "delivery"
+        button_text = "🛍️ Browse Products"
     else:
-        keyboard = [
-            ["🍽 Order Food", "📦 Track Order"],
-            ["📞 Contact Staff"]
-        ]
+        # restaurant
+        if is_join_flow or has_join_session:
+            web_mode = "dine_in"
+            button_text = "🍽️ View Dine-in Menu"
+        elif service_mode == "dine_in":
+            web_mode = "dine_in"
+            button_text = "🍽️ View Dine-in Menu"
+        elif service_mode == "delivery":
+            web_mode = "delivery"
+            button_text = "🚚 View Delivery Menu"
+        else:
+            web_mode = "delivery"
+            button_text = "🛒 Browse Menu & Order"
 
-    # --- BEAUTIFUL WELCOME MESSAGES ---
-    messages = {
-        "restaurant": {
-            "icon": "🍽️",
-            "role": "Your personal dining assistant",
-            "features": "🛍 Browse delicious meals\n🛒 View your cart\n📦 Track your orders\n⚡ Fast & easy ordering"
-        },
-        "vendor_goods": {
-            "icon": "🛍️",
-            "role": "Your personal shopping assistant",
-            "features": "🛍️ Browse products\n🛒 Add to cart\n📦 Track orders\n💰 Quick checkout"
-        },
-        "vendor_cooked_food": {
-            "icon": "🍲",
-            "role": "Your personal food vendor",
-            "features": "🍽 Browse fresh meals\n🛒 Place orders\n📦 Track deliveries\n⚡ Fresh & fast"
-        },
+    query_params = {
+        "mode": web_mode,
+        "platform": "telegram",
     }
 
-    if business_type == "restaurant":
-        msg = messages["restaurant"]
-    elif business_type == "vendor" and vendor_type == "goods":
-        msg = messages["vendor_goods"]
-    elif business_type == "vendor" and vendor_type == "cooked_food":
-        msg = messages["vendor_cooked_food"]
-    else:
-        msg = messages["restaurant"]
+    if has_join_session or is_join_flow:
+        query_params["join"] = "true"
 
-    # ✅ BEAUTIFUL CAPTION DESIGN
+    if participant_uuid:
+        query_params["p"] = participant_uuid
+
+    # Use /api/menu/<restaurant_id>/ as in your former approach
+    web_app_url = f"{NGROK_DJANGO.rstrip('/')}/api/menu/{restaurant_id}/?{urlencode(query_params)}"
+
+    inline_keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                text=button_text,
+                web_app=WebAppInfo(url=web_app_url),
+            )
+        ]
+    ])
+
+    # --- SEND WELCOME MESSAGE + WEBAPP BUTTON ---
+    # Telegram only allows ONE reply_markup per message.
+    # Send welcome photo/text first (no keyboard or minimal), then WebApp button message.
     welcome_text = (
         f"👋 <b>Hey {first_name}!</b>\n\n"
-        f"Welcome to <b>{restaurant_name}</b> {msg['icon']}\n"
-        f"<i>{msg['role']}</i>\n\n"
-        "➖➖➖➖➖➖➖➖➖➖\n"
-        f"✨ <b>What you can do:</b>\n"
-        f"{msg['features']}\n"
-        "➖➖➖➖➖➖➖➖➖➖\n\n"
-        "👇 <b>Choose an option below to get started:</b>"
+        f"Welcome to <b>{restaurant_name}</b>\n\n"
+        "👇 <i>Tap below to open the menu and place your order:</i>"
     )
 
-    # ✅ FALLBACK IMAGE (If restaurant has no image)
     default_image = "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?q=80&w=1000&auto=format&fit=crop"
 
     if image:
-        
-        # ✅ Strip the trailing slash from NGROK and the leading slash from image
         base_url = NGROK_DJANGO.rstrip('/')
         image_path = image.lstrip('/')
         image_url = f"{base_url}/{image_path}"
-
     else:
         image_url = default_image
 
-    # ✅ SEND PHOTO WITH CAPTION
     try:
-
         import httpx
-        logger.info(f"Downloading image: {image_url}")
-        
-        # 1. Download the image using httpx with the ngrok bypass header
         async with httpx.AsyncClient() as client:
             img_response = await client.get(
-                image_url, 
+                image_url,
                 headers={"ngrok-skip-browser-warning": "true"},
-                timeout=10.0
+                timeout=10.0,
             )
             img_response.raise_for_status()
             image_bytes = img_response.content
-
-        logger.info(f"Image downloaded successfully. Size: {len(image_bytes)} bytes")
 
         await context.bot.send_photo(
             chat_id=chat_id,
             photo=image_bytes,
             caption=welcome_text,
             parse_mode="HTML",
-            reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
         )
     except Exception as e:
         logger.error(f"Failed to send photo, falling back to text: {e}")
-        # Fallback to text message if image URL fails
         await context.bot.send_message(
             chat_id=chat_id,
             text=welcome_text,
             parse_mode="HTML",
-            reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
         )
 
+    # WebApp button message (InlineKeyboard with web_app)
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            "🍽️ <b>Welcome to our Menu!</b>\n\n"
+            "Explore our delicious offerings, customize your meal, and place your order directly through the app.\n\n"
+            "👇 <i>Tap the button below to get started:</i>"
+        ),
+        reply_markup=inline_keyboard,
+        parse_mode="HTML",
+    )
 
 
 async def telegram_registration(telegram_id, first_name, username, restaurant_id):
-    """
-    Register a user from Telegram.
-    Returns:
-        {"ok": True, "data": {...}}                       → success
-        {"ok": False, "recoverable": True, "error": ...}  → retry
-        {"ok": False, "recoverable": False, "error": ...} → fail immediately
-    """
     payload = {
         "telegram_id": int(telegram_id),
         "first_name": str(first_name),
         "username": str(username),
-        "restaurant_id": str(restaurant_id)
+        "restaurant_id": str(restaurant_id),
     }
-    
+
     url = "http://web:8000/userauths/register_user/restaurant/telegram/"
     headers = {
         "Accept": "application/json",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
     }
-    
+
     try:
         response, success = await _request_with_retry(
             method="POST",
             url=url,
             json=payload,
             headers=headers,
-            timeout=30.0
+            timeout=30.0,
         )
-        
-        # Network / 5xx failure — retry is reasonable
+
         if not success or response is None:
             logger.warning("Registration network/5xx failure for telegram_id=%s", telegram_id)
             return {"ok": False, "recoverable": True, "error": "Network error"}
-        
-        # Parse response body
+
         try:
             data = response.json()
         except Exception:
             data = {}
-        
-        # 400 = bad input — retry is pointless
+
         if response.status_code == 400:
-            logger.error(
-                "Registration 400 (bad data) for telegram_id=%s: %s",
-                telegram_id, data
-            )
+            logger.error("Registration 400 for telegram_id=%s: %s", telegram_id, data)
             return {"ok": False, "recoverable": False, "error": data.get("error", "Bad request")}
-        
-        # 2xx = success
+
         if 200 <= response.status_code < 300:
             logger.info("User registration successful: %s", data)
             return {"ok": True, "data": data}
-        
-        # Other 4xx — treat as permanent
-        logger.error(
-            "Registration %d for telegram_id=%s: %s",
-            response.status_code, telegram_id, data
-        )
+
+        logger.error("Registration %d for telegram_id=%s: %s", response.status_code, telegram_id, data)
         return {
             "ok": False,
             "recoverable": False,
-            "error": data.get("error", f"API returned {response.status_code}")
+            "error": data.get("error", f"API returned {response.status_code}"),
         }
-    
+
     except Exception as e:
         logger.exception("Registration exception for telegram_id=%s", telegram_id)
         return {"ok": False, "recoverable": True, "error": str(e)}

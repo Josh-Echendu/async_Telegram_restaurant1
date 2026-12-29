@@ -363,7 +363,8 @@
   otpCode: '',
   isVerified: false,
   isVerifying: false,
-  sessionId: null,
+  participantUuid: '{{ participant|default:'' }}',
+
 
   // ===== JOIN REQUEST MODALS =====
   showWaitingModal: false,
@@ -499,14 +500,15 @@
         const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
 
         const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
-        const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
         const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
+        const participantUuidKey = `dine_in_participant_uuid_${userId}_${this.restaurantId}`;
+
 
         const clearSession = () => {
-            this.sessionId = null;
+            this.participantUuid = null
             this.isVerified = false;
             localStorage.removeItem(verifiedKey);
-            localStorage.removeItem(sessionIdKey);
+            localStorage.removeItem(participantUuidKey);
             localStorage.removeItem(tableKey);
         };
 
@@ -549,8 +551,9 @@
 
         // Build headers (only add X-Session-ID for verified dine-in)
         const headers = {};
-        if (this.mode === 'dine_in' && this.sessionId) {
-            headers['X-Session-ID'] = this.sessionId;
+
+        if (this.mode === 'dine_in' && this.participantUuid) {
+            headers['X-Participant-UUID'] = this.participantUuid;
         }
 
         const url = `/api/restaurant/${restaurantId}/products/${cid}/?mode=${this.mode}`;
@@ -650,8 +653,8 @@
 
         // Build headers (only add X-Session-ID for verified dine-in)
         const headers = {};
-        if (this.mode === 'dine_in' && this.sessionId) {
-            headers['X-Session-ID'] = this.sessionId;
+        if (this.mode === 'dine_in' && this.participantUuid) {
+            headers['X-Participant-UUID'] = this.participantUuid;
         }
 
         const url = `/api/restaurant/${restaurantId}/categories/?mode=${this.mode}`;
@@ -889,9 +892,9 @@
         };
 
         if (this.platform === 'telegram') {
-            payload.telegram_id = this.telegramId;
+            payload.user_id = this.telegramId;
         } else if (this.platform === 'whatsapp') {
-            payload.whatsapp_id = this.userId;
+            payload.user_id = this.userId;
         }
 
         // ── Send request with retry ──
@@ -972,19 +975,21 @@
 
             // ── Save session state ──
             this.isVerified = true;
-            this.sessionId = data.session_id;
+            this.participantUuid = data.participant_uuid;
             this.table_number = data.table_number;
             this.showOtpModal = false;
 
             // ── Persist to localStorage (user-specific keys) ──
             const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
             const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
-            const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
             const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
+
+            const participantUuidKey = `dine_in_participant_uuid_${userId}_${this.restaurantId}`;
 
             localStorage.setItem(verifiedKey, 'true');
             localStorage.setItem(tableKey, this.table_number);
-            localStorage.setItem(sessionIdKey, data.session_id);
+            localStorage.setItem(participantUuidKey, data.participant_uuid);
+
 
             // ── Success toast (include waiter name if provided) ──
             const waiterName = data.waiter_name || 'your waiter';
@@ -1009,7 +1014,7 @@
   initOtpVerification() {
     const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
     const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
-    const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
+    const participantUuidKey = `dine_in_participant_uuid_${userId}_${this.restaurantId}`;
     const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
 
     console.log('initOtpVerification - userId:', userId);
@@ -1018,12 +1023,12 @@
     console.log('initOtpVerification - mode:', this.mode);
 
     const verified = localStorage.getItem(verifiedKey);
-    const savedSessionId = localStorage.getItem(sessionIdKey);
+    const savedParticipantUuid = localStorage.getItem(participantUuidKey);
     const savedTable = localStorage.getItem(tableKey);
-    
-    if (verified === 'true' && savedSessionId && this.mode === 'dine_in') {
+
+    if (verified === 'true' && savedParticipantUuid && this.mode === 'dine_in') {
         this.isVerified = true;
-        this.sessionId = savedSessionId;
+        this.participantUuid = savedParticipantUuid;
         this.table_number = savedTable;
         console.log('User already verified, skipping OTP modal');
         return;
@@ -1053,8 +1058,7 @@
       this.sseClosingIntentionally = false;
 
       const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
-      const sseUrl = `/restaurants/sse/join-status/${this.restaurantId}/${this.platform}/${userId}/`;
-
+      const sseUrl = `/restaurants/sse/join-status/${this.participantUuid}/`;
       
       console.log('🔌 Opening SSE connection...', sseUrl);
       
@@ -1104,20 +1108,20 @@
                   // ✅ 2. Set all state from SSE data
                   
                   this.isVerified = true;
-                  this.sessionId = data.session_id;
+                  this.participantUuid = data.participant_uuid;
                   this.table_number = data.table_number;
                   
                   // ✅ 3. Build user-specific localStorage keys
                   const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
                   const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
-                  const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
+                  const participantUuidKey = `dine_in_participant_uuid_${userId}_${this.restaurantId}`;
                   const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
                   
                   // ✅ 4. Save to localStorage using the correct keys
+
                   localStorage.setItem(verifiedKey, 'true');
-                  localStorage.setItem(sessionIdKey, data.session_id);
+                  localStorage.setItem(participantUuidKey, data.participant_uuid);
                   localStorage.setItem(tableKey, data.table_number);
-                  
                   console.log('✅ Host accepted! Loading menu...');
                   
                   // ✅ 5. Close modals
@@ -1318,19 +1322,55 @@
             this.showDeclinedModal = false;
 
             if (status === 'accepted') {
-                // User is already the host, or already a participant
-                this.showWaitingModal = false;
-                this.toast = { visible: true, message: `✅ ${data.message || 'You are already at this table.'}` };
-                setTimeout(() => this.toast.visible = false, 5000);
+              
+              // ✅ 1. Correct casing (isVerified, not isverified)
+              // ✅ 2. Set all state from SSE data
+              
+              this.isVerified = true;
+              this.participantUuid = data.participant_uuid;
+              this.table_number = data.table_number;
+              
+              // ✅ 3. Build user-specific localStorage keys
+              const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
+              const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
+              const participantUuidKey = `dine_in_participant_uuid_${userId}_${this.restaurantId}`;
+              const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
+              
+              // ✅ 4. Save to localStorage using the correct keys
 
-                // Load the menu immediately since they're already accepted
-                this.loadCategories();
-                this.loadProducts('all');
-                return;
-            }
+              localStorage.setItem(verifiedKey, 'true');
+              localStorage.setItem(participantUuidKey, data.participant_uuid);
+              localStorage.setItem(tableKey, data.table_number);
+              console.log('✅ Host accepted! Loading menu...');
+              
+              // ✅ 5. Close modals
+              this.showOtpModal = false;
+              this.showWaitingModal = false;
+              this.showDeclinedModal = false;
+              
+              this.toast = { 
+                  visible: true, 
+                  message: '🎉 Host accepted! You are connected to the table.' 
+              };
+              setTimeout(() => this.toast.visible = false, 3000);
+              
+              // Load menu
+              this.loadCategories();
+              this.loadProducts('all');
+              
+              // ✅ MARK AS INTENTIONAL
+              this.sseClosingIntentionally = true;
+
+              // Close SSE (no longer needed)
+              this.eventSource.close();
+              this.eventSource = null;
+              return;
+          }
 
             if (status === 'pending' || isNewlyPending) {
+
                 // Show waiting modal and restart SSE
+                this.participantUuid = data.participant_uuid;
                 this.showWaitingModal = true;
                 this.startSSEConnection();
 
@@ -1345,6 +1385,7 @@
 
             // Fallback — unknown status shape
             this.showWaitingModal = true;
+
             this.startSSEConnection();
             this.toast = { visible: true, message: '✅ Request sent! Waiting for host...' };
             setTimeout(() => this.toast.visible = false, 7000);
@@ -1520,7 +1561,7 @@
           mode: 'dine_in',
           table_number: this.table_number,
           platform: this.platform,  // ← ADD THIS
-          session_id: this.sessionId
+          participant_uuid: this.participantUuid
 
       };
       console.log('table_number: ', payload)
@@ -1858,7 +1899,6 @@
         const restaurantId = pathParts[2];
 
         const payload = {
-            session_id: this.sessionId,
             restaurant_id: restaurantId,
             platform: this.platform,
         };
@@ -1875,55 +1915,51 @@
             { data: payload }
         );
 
-        // ── Network failure / all 5xx after retries ──
+        // Network failure / all 5xx after retries
         if (!success || response.status >= 500) {
             console.error('Session check failed: network or server error');
-            return; 
+            return;
         }
 
-        // ── 404 → user not linked to restaurant ──
+        // 404 → user not linked to restaurant
         if (response.status === 404) {
             console.warn('Session check: user not linked to this restaurant');
             return;
         }
 
-        // ── Any other 4xx ──
+        // Any other 4xx
         if (response.status >= 400) {
             console.warn('Session check: unexpected status', response.status, response.data);
             return;
         }
 
-        // ── 2xx → check the flag ──
-        if (response.data.has_active_payment) {
+        const data = response.data || {};
+
+        // ── 1. If verified (host or accepted participant on a verified table) ──
+        if (data.is_verified) {
+            this.isVerified = true;
+            this.participantUuid = data.participant_uuid;
+            this.table_number = data.table_number;
+
+            const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
+            const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
+            const participantUuidKey = `dine_in_participant_uuid_${userId}_${this.restaurantId}`;
+            const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
+
+            localStorage.setItem(verifiedKey, 'true');
+            localStorage.setItem(tableKey, this.table_number);
+            localStorage.setItem(participantUuidKey, this.participantUuid);
+
+            this.showOtpModal = false;
+            this.showWaitingModal = false;
+            this.showDeclinedModal = false;
+
+            console.log('✅ Recovered verified table session:', this.participantUuid);
+        }
+
+        // ── 2. If payment is in progress, lock ordering ──
+        if (data.has_active_payment) {
             this.paymentSessionActive = true;
-            
-            // 👇 THE SIMPLE FIX: Force close the OTP modal
-            this.showOtpModal = false; 
-
-            // 👇 HEAL THE FRONTEND STATE & LOCALSTORAGE
-            if (response.data.session_id) {
-
-                this.isVerified = true;
-                this.sessionId = response.data.session_id;
-                this.table_number = response.data.table_number;
-                
-                // Build user-specific localStorage keys
-                const userId = this.platform === 'telegram' ? this.telegramId : this.userId;
-                const verifiedKey = `dine_in_verified_${userId}_${this.restaurantId}`;
-                const sessionIdKey = `dine_in_session_id_${userId}_${this.restaurantId}`;
-                const tableKey = `dine_in_table_${userId}_${this.restaurantId}`;
-                
-                // Re-save to localStorage
-                localStorage.setItem(verifiedKey, 'true');
-                localStorage.setItem(sessionIdKey, this.sessionId);
-                localStorage.setItem(tableKey, this.table_number);
-                
-                console.log('✅ Recovered lost session from backend:', this.sessionId);
-
-                // 👇 THE FIX: Load the menu now that we are verified!
-                this.loadCategories();
-                this.loadProducts('all');
-            }
 
             this.toast = {
                 visible: true,
@@ -1945,83 +1981,54 @@ x-init="
 
   const pathParts = window.location.pathname.split('/').filter(p => p);
   restaurantId = pathParts[2] || '{{ restaurant_id }}';
-  
-  console.log('platform:', platform);
-  console.log('userId:', userId);
-  console.log('telegramId:', telegramId);
-  console.log('table_number:', table_number);
-  console.log('mode:', mode);
 
-
-  // ✅ Determine user identifier based on platform
+  // ✅ Restore cart
   const cartUserId = platform === 'telegram' ? telegramId : userId;
   const storageKey = `fork_cart_${cartUserId}_${restaurantId}`;
   const saved = localStorage.getItem(storageKey);
-  
+
   if (saved) {
-    try{
-      // REMOVE 'this.' - Alpine maps these directly to your data object
+    try {
       cart = JSON.parse(saved);
-    } catch(e) {
+    } catch (e) {
       console.error('Failed to parse saved cart:', e);
       cart = [];
     }
   }
 
-   // ✅ Detect if this user came from a join link
-    const urlParams = new URLSearchParams(window.location.search);
-    isJoiner = urlParams.get('join') === 'true';
-    console.log('🚨 isJoiner:', isJoiner);
-    console.log('🚨 mode:', mode);
-    console.log('🚨 isVerified:', isVerified);
+  // ✅ Detect joiner from URL
+  const urlParams = new URLSearchParams(window.location.search);
+  isJoiner = urlParams.get('join') === 'true';
 
-  // ✅ Start SSE ONLY for joiners
-  if (mode === 'dine_in' && isJoiner) {
-      
-      startSSEConnection();
-      console.log('✅ SSE started for joiner');
-
+  // ✅ Check active payment first for dine-in
+  if (mode === 'dine_in') {
+    await checkPaymentSession();
   }
 
-  // ✅ Only init OTP for non-joiners
-  if (mode === 'dine_in' && !isJoiner) {
-      initOtpVerification();
+  // ✅ Dine-in flow — only if not already verified by checkPaymentSession
+  if (mode === 'dine_in' && !isVerified) {
+      if (isJoiner) {
+          startSSEConnection();
+      } else {
+          initOtpVerification();
+      }
   }
 
-  console.log('=== AFTER initOtpVerification ===');
-  console.log('isVerified:', isVerified);
-  console.log('showOtpModal:', showOtpModal);
-
-
-  // Load LGA data for delivery mode
+  // ✅ Delivery
   if (mode === 'delivery') {
-      fetch('/static/data/nigeria-lgas.json')
-          .then(r => r.json())
-          .then(data => {
-              allLgas = data;
-          })
-          .catch(e => console.error('Failed to load LGAs:', e));
+    fetch('/static/data/nigeria-lgas.json')
+      .then(r => r.json())
+      .then(data => {
+        allLgas = data;
+      })
+      .catch(e => console.error('Failed to load LGAs:', e));
   }
 
-
-  // Load categories:
-  // - Delivery: always load (no verification needed)
-  // - Dine-in: only load if OTP verified
-  // Only load categories if verified or delivery mode
+  // ✅ Load menu if delivery or already verified
   if (mode === 'delivery' || isVerified) {
-
-    console.log('about to load categories')
     loadCategories();
-
-    console.log('about to load products')
     loadProducts('all');
   }
-  
-  // ✅ Only check payment session for dine-in (delivery is pay-as-you-go)
-  if (mode === 'dine_in') {
-      checkPaymentSession();
-  }
-
 "
 class="max-w-7xl mx-auto px-4 sm:px-5 lg:px-6 pb-24 relative"
 >

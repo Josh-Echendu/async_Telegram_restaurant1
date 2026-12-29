@@ -231,14 +231,14 @@ class GenerateOTPForTableAPIView(APIView):
                 )
 
             # ✅ Now create the fresh session
-            session = DineInOTPSession.create_session(
+            dine_session = DineInOTPSession.create_session(
                 restaurant=restaurant,
                 table_number=table_number,
                 waiter_telegram_id=waiter_telegram_id,
                 waiter_username=waiter_username,
             )
 
-            otp = session.generate_otp()
+            otp = dine_session.generate_otp()
 
         logger.info(f"OTP generated for Table {table_number} by waiter {waiter_telegram_id}")
 
@@ -247,7 +247,7 @@ class GenerateOTPForTableAPIView(APIView):
             # "session_id": session.session_id,
             "otp_code": otp,
             "expires_in": 60,
-            "waiter_username": session.waiter_username or "waiter",
+            "waiter_username": dine_session.waiter_username or "waiter",
             "message": f"OTP {otp} generated for Table {table_number}"
         }, status=201)
 
@@ -265,23 +265,21 @@ class VerifyOTPAPIView(APIView):
 
     def post(self, request):
 
-        print("request otp: ", request.data)
-        telegram_id = request.data.get('telegram_id')
-        whatsapp_id = request.data.get('whatsapp_id')
+        user_id = request.data.get('user_id')
         restaurant_id = request.data.get('restaurant_id')
         otp_code = request.data.get('otp_code')
         platform = (request.data.get('platform') or "").lower()
 
-        if not all([(telegram_id or whatsapp_id), restaurant_id, otp_code]):
+        if not all([user_id, restaurant_id, otp_code]):
             return Response({"error": "Missing required fields"}, status=400)
 
         print("user resolution")
         # ---------------- USER RESOLUTION ----------------
         if platform == "telegram":
-            active_user = TelegramUser.objects.filter(telegram_id=telegram_id).first()
+            active_user = TelegramUser.objects.filter(telegram_id=user_id).first()
             print("telegram active user: ", active_user)
         elif platform == "whatsapp":
-            active_user = TelegramUser.objects.filter(whatsapp_id=whatsapp_id).first()
+            active_user = TelegramUser.objects.filter(whatsapp_id=user_id).first()
             print("whatsapp active user: ", active_user)
 
         else:
@@ -302,7 +300,7 @@ class VerifyOTPAPIView(APIView):
         try:
             with transaction.atomic():
 
-                session = (
+                dine_session = (
                     DineInOTPSession.objects.select_related('restaurant')
                     .select_for_update()
                     .filter(
@@ -315,46 +313,58 @@ class VerifyOTPAPIView(APIView):
                     .first()
                 )
 
-                if not session:
+                if not dine_session:
                     return Response({"error": "Invalid or expired OTP"}, status=400)
 
-                if session.status != "pending":
+                if dine_session.status != "pending":
                     return Response({"error": "Session already used"}, status=400)
 
-                # ---------------- VERIFY SESSION ----------------
-                if session.user is not None:
+                if dine_session.user is not None:
                     return Response({"error": "This OTP has already being used"}, status=400)
-                
-                if session.waiter_telegram_id is None:
+
+                if dine_session.waiter_telegram_id is None:
                     return Response({"error": "Invalid session"}, status=400)
-                
-                session.verify(active_user=active_user, platform=platform)  # uses your method (cleaner than manual update)
+
+                # Verify the table session for the host
+                dine_session.verify(active_user=active_user, platform=platform)
+
+                # Create the host as an accepted participant so the host also has
+                # a participant_uuid capability token for dine-in ordering.
+                host_participant = DineInSessionParticipant.objects.create(
+                    session=dine_session,
+                    user=active_user,
+                    status='accepted',
+                    is_host=True,
+                    platform=platform,
+                    resolved_at=timezone.now(),
+                )
 
         except Exception:
             return Response({"error": "Server error"}, status=500)
-
+        
         # Send the table session link to the host user
         try:
-            join_link = f"{settings.NGROK_DJANGO}/restaurants/join/{session.session_token}/"
+            join_link = f"{settings.NGROK_DJANGO}/restaurants/join/{dine_session.session_token}/"
 
             message = (
-                f"You're verified at Table {session.table_number}, {session.restaurant.name}.\n\n"
+                f"You're verified at Table {dine_session.table_number}, {dine_session.restaurant.name}.\n\n"
                 f"Share this link with your friends so they can join:\n{join_link}"
             )
             if platform == "telegram":
-                send_host_telegram_message(chat_id=telegram_id, session=session, message=message)
+                send_host_telegram_message(chat_id=user_id, session=dine_session, message=message)
             elif platform == "whatsapp":
-                send_host_whatsapp_message(recipient_id=whatsapp_id, session=session, message=message)
+                send_host_whatsapp_message(recipient_id=user_id, session=dine_session, message=message)
         except Exception:
-            logger.warning(f"Failed to send join link for session {session.session_id}", exc_info=True)
+            logger.warning(f"Failed to send join link for session {dine_session.session_id}", exc_info=True)
             # don't fail the request — customer is still verified, just missed the link message
 
         return Response({
             "success": True,
-            "message": f"Verified! You are at Table {session.table_number}",
-            "session_id": session.session_id,
-            "table_number": session.table_number,
-            "waiter_name": session.waiter_username or "waiter"
+            "message": f"Verified! You are at Table {dine_session.table_number}",
+            "table_number": dine_session.table_number,
+            "waiter_name": dine_session.waiter_username or "waiter",
+            "participant_uuid": host_participant.participant_uuid,
+            "is_host": host_participant.is_host,
         })
 
 verify_otp_api_view = VerifyOTPAPIView.as_view()
@@ -396,17 +406,17 @@ def send_host_whatsapp_message(recipient_id, session, message):
 
 
 def join_landing_redirect(request, session_token):
-    session = get_object_or_404(DineInOTPSession, session_token=session_token, status='verified')
+    dine_session = get_object_or_404(DineInOTPSession, session_token=session_token, status='verified')
     
     # Remove @ if it exists
-    bot_username = session.restaurant.bot_username
+    bot_username = dine_session.restaurant.bot_username
     if bot_username and bot_username.startswith('@'):
         bot_username = bot_username[1:]  # Remove the @
     
     context = {
-        'table_number': session.table_number,
-        'restaurant_name': session.restaurant.name,
-        'whatsapp_link': f"https://wa.me/{session.restaurant.whatsapp_business_phone}?text=join_{session_token}",
+        'table_number': dine_session.table_number,
+        'restaurant_name': dine_session.restaurant.name,
+        'whatsapp_link': f"https://wa.me/{dine_session.restaurant.whatsapp_business_phone}?text=join_{session_token}",
         'telegram_link': f"https://t.me/{bot_username}?start=join_{session_token}",
     }
     
@@ -414,35 +424,34 @@ def join_landing_redirect(request, session_token):
 
 
 
+
 class RequestJoinTableAPIView(APIView):
     """
     POST /restaurant/dine-in/request-join/
-    Called when Sandra/Tunde/Emma taps the host's shared link
+    Called when a guest taps the host's shared link.
     """
 
     def post(self, request):
-
         user_id = request.data.get('user_id')
         restaurant_id = request.data.get('restaurant_id')
         session_token = request.data.get('session_token')
         platform = (request.data.get('platform') or "").lower()
-        idempotency_key = request.data.get('idempotency_key')  # ✅ ADD THIS
+        idempotency_key = request.data.get('idempotency_key')
 
-        # 🔥 SMART FALLBACK: If no token in request, get from Redis i.e request from browser, i.e no session_token
+        # Smart fallback: browser requests have no session_token in body
         if session_token is None:
-            session_token_bytes = redis_client.get(f"user_session_token:{restaurant_id}:{user_id}")
+            session_token_bytes = redis_client.get(
+                f"user_session_token:{restaurant_id}:{user_id}"
+            )
             if session_token_bytes:
                 session_token = session_token_bytes.decode()
-                print("session token: ", session_token)
-
         else:
-            # 🔐 INTERNAL SECURITY for request from telegram/whatsapp i.e session_token is sent from request
+            # Internal security for Telegram/WhatsApp bot requests
             api_key = request.headers.get("X-INTERNAL-API-KEY")
             if api_key != settings.INTERNAL_API_KEY:
                 return Response({"error": "unauthorized"}, status=403)
 
         if not all([user_id, session_token, platform, restaurant_id]):
-            print("Missing required fields")
             return Response({"error": "Missing required fields"}, status=400)
 
         if platform == "telegram":
@@ -450,287 +459,417 @@ class RequestJoinTableAPIView(APIView):
         elif platform == "whatsapp":
             active_user = TelegramUser.objects.filter(whatsapp_id=user_id).first()
         else:
-            print("Invalid platform")
             return Response({"error": "Invalid platform"}, status=400)
 
         if not active_user:
             return Response({"error": "User not registered"}, status=404)
 
         restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
-        
-        # ✅ CHECK IDEMPOTENCY FIRST
+
+        if not RestaurantMembership.objects.filter(
+            customer_user=active_user,
+            restaurant__rid=restaurant_id,
+        ).exists():
+            return Response(
+                {"error": "User not linked to this restaurant"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # Idempotency check (Redis cache; safe read)
         if idempotency_key:
             idempotent_result = redis_client.get(f"join_idempotent:{idempotency_key}")
             if idempotent_result:
-
-                # Already processed - return previous result
                 return Response(json.loads(idempotent_result), status=200)
-        
+
+        # ─── FAST READ WITHOUT LOCK ───
+        dine_session = (
+            DineInOTPSession.objects
+            .select_related('restaurant')
+            .filter(
+                session_token=session_token,
+                restaurant=restaurant,
+                status='verified',
+            )
+            .first()
+        )
+
+        if not dine_session:
+            return Response({"error": "Session not found or not verified"}, status=404)
+
+        # Host protection
+        if dine_session.user == active_user:
+            print("echendujosh: ", active_user)
+            response_data = {
+                "success": True,
+                "status": "accepted",
+                "message": "You are already the host of this table",
+                "participant_uuid": None,
+                "table_number": dine_session.table_number,
+            }
+            self._cache_idempotency(idempotency_key, response_data)
+            return Response(response_data, status=200)
+
+        # Already pending / accepted → return existing UUID and reseed Redis
+        existing = (
+            DineInSessionParticipant.objects
+            .filter(
+                session=dine_session,
+                user=active_user,
+                status__in=['pending', 'accepted'],
+            )
+            .only('participant_uuid', 'status')
+            .first()
+        )
+
+        if existing:
+            response_data = {
+                "success": True,
+                "status": existing.status,
+                "message": (
+                    "Request already pending"
+                    if existing.status == 'pending'
+                    else "You are already part of this table"
+                ),
+                "participant_uuid": existing.participant_uuid,
+                "table_number": dine_session.table_number,
+            }
+            self._safe_redis_join_status(
+                existing.participant_uuid,
+                existing.status,
+                dine_session.table_number,
+            )
+            self._cache_idempotency(idempotency_key, response_data)
+            return Response(response_data, status=200)
+
+        # ─── NARROW ATOMIC: LOCK + WRITE ───
+        participant = None
+        is_new_participant = False
+        participant_uuid = None
+        status_value = 'pending'
+
         try:
             with transaction.atomic():
-
-                #  Extract the Host session
-                session = get_object_or_404(
-                    DineInOTPSession.objects.select_related('restaurant').select_for_update(),
-                    session_token=session_token,
-                    restaurant=restaurant,
-                    status='verified'
-                )
-                print("session already verified by host: ")
-
-                if session.user == active_user:
-                    logger.info("You are already the host of this table")
-                    print("You are already the host of this table")
-                    return Response({
-                        "success": True,
-                        "status": "accepted",
-                        "message": "You are already the host of this table"
-                    }, status=200)
-
-                if DineInSessionParticipant.objects.filter(
-                    session=session, user=active_user, status='pending'
-                ).exists():
-                    logger.info("Request already pending")
-                    return Response({
-                        "success": True,
-                        "status": "pending",
-                        "message": "Request already pending"
-                    }, status=200)
-
-                if DineInSessionParticipant.objects.filter(
-                    session=session, user=active_user, status='accepted'
-                ).exists():
-                    logger.info("You are already part of this table")
-                    return Response({
-                        "success": True,
-                        "status": "accepted",
-                        "message": "You are already part of this table"
-                    }, status=200)
-                
-                participant = DineInSessionParticipant.objects.create(
-                    session=session, user=active_user, status='pending', platform=platform
+                dine_session_locked = (
+                    DineInOTPSession.objects
+                    .select_for_update(of=('self',))
+                    .only('id', 'table_number')
+                    .get(id=dine_session.id)
                 )
 
-                # ✅ Single key with full payload — status + session_id + table_number
-                redis_client.set(
-                    f"join:{participant.id}",
-                    json.dumps({
-                        "status": "pending",
-                        "session_id": None,
-                        "table_number": session.table_number,
-                    }),
-                    ex=86400
+                existing_locked = (
+                    DineInSessionParticipant.objects
+                    .filter(
+                        session=dine_session_locked,
+                        user=active_user,
+                        status__in=['pending', 'accepted'],
+                    )
+                    .only('participant_uuid', 'status')
+                    .first()
                 )
 
-                # Reverse lookup key
-                redis_client.set(
-                    f"join_id:{session.restaurant.rid}:{platform}:{user_id}",
-                    participant.id,
-                    ex=86400
+                if existing_locked:
+                    participant_uuid = existing_locked.participant_uuid
+                    status_value = existing_locked.status
+                else:
+                    participant = DineInSessionParticipant.objects.create(
+                        session=dine_session_locked,
+                        user=active_user,
+                        status='pending',
+                        platform=platform,
+                        is_host=False,
+                    )
+                    is_new_participant = True
+                    participant_uuid = participant.participant_uuid
+                    status_value = 'pending'
+
+                    def _write_join_redis(p_uuid=participant_uuid, t_num=dine_session_locked.table_number):
+                        self._safe_redis_join_status(p_uuid, 'pending', t_num)
+
+                    transaction.on_commit(_write_join_redis)
+
+        except IntegrityError:
+
+            # Unique active constraint raced in — fetch existing and return directly.
+            # Do NOT fall through to notification code.
+            try:
+                existing = (
+                    DineInSessionParticipant.objects
+                    .filter(
+                        session=dine_session,
+                        user=active_user,
+                        status__in=['pending', 'accepted'],
+                    )
+                    .only('participant_uuid', 'status')
+                    .first()
                 )
-                print(f"Participant {participant.id} created for session {session.session_id} by user {active_user.id}")
 
-                # ✅ SEND NOTIFICATION WITH RETRY
-                notification_sent = self._send_notification_with_retry(
-                    session=session,
-                    participant=participant,
-                    active_user=active_user,
-                    platform=platform,
-                    max_retries=3
+            except Exception as query_err:
+                logger.exception(f"Fallback query after IntegrityError failed: {query_err}")
+                return Response({"error": "Server error"}, status=500)
+
+            if not existing or not existing.participant_uuid:
+                logger.error(
+                    f"IntegrityError but no active participant found for session {dine_session.id}, user {active_user.id}"
+                )
+                return Response(
+                    {"error": "Could not process join request. Please try again."},
+                    status=409,
                 )
 
-                print(f"Notification sent: {notification_sent} for participant {participant.id} in session {session.session_id}")
-
-                if not notification_sent:
-
-                    retry_join_notification.delay(participant.id, session.id, active_user.id, platform)
-                    
-                    # Still return success to user
-                    # They will get notification when host responds
-                    logger.warning(f"Notification failed for participant {participant.id}, queued for retry")
+            response_data = {
+                "success": True,
+                "status": existing.status,
+                "message": (
+                    "Request already pending"
+                    if existing.status == 'pending'
+                    else "You are already part of this table"
+                ),
+                "participant_uuid": existing.participant_uuid,
+                "table_number": dine_session.table_number,
+            }
+            self._safe_redis_join_status(
+                existing.participant_uuid,
+                existing.status,
+                dine_session.table_number,
+            )
+            self._cache_idempotency(idempotency_key, response_data)
+            return Response(response_data, status=200)
 
         except Exception as e:
             logger.exception(f"Error processing join request: {e}")
             return Response({"error": "Server error"}, status=500)
 
+        
+        # ─── Only newly created participant triggers notification ───
+        if is_new_participant and participant and participant.status == 'pending':
+            notification_sent = self._send_notification_with_retry(
+                session=dine_session,
+                participant=participant,
+                active_user=active_user,
+                platform=platform,
+                max_retries=3,
+            )
+            if not notification_sent:
+                retry_join_notification.delay(
+                    participant.id, dine_session.id, active_user.id, platform
+                )
+                logger.warning(
+                    f"Notification failed for participant {participant.id}, queued for retry"
+                )
+
         response_data = {
             "success": True,
-            # "participant_id": participant.id,
-            "message": "Request sent. Waiting for host to accept.",
-            "table_number": session.table_number,
+            "message": (
+                "Request sent. Waiting for host to accept."
+                if status_value == 'pending'
+                else "You are already part of this table"
+            ),
+            "participant_uuid": participant_uuid,
+            "table_number": dine_session.table_number,
         }
-        
-        # ✅ STORE IDEMPOTENCY RESULT
-        if idempotency_key:
+        self._cache_idempotency(idempotency_key, response_data)
+        return Response(response_data, status=201 if is_new_participant else 200)
+
+
+    # ─── helpers (no transaction dependency) ───
+    def _safe_redis_join_status(self, participant_uuid, status_value, table_number):
+        if not participant_uuid:
+            return
+        try:
+            redis_client.set(
+                f"join:{participant_uuid}",
+                json.dumps({
+                    "status": status_value,
+                    "participant_uuid": participant_uuid if status_value != 'declined' else None,
+                    "table_number": table_number,
+                }),
+                ex=86400,
+            )
+        except Exception as redis_err:
+            logger.warning(f"Redis join write failed for {participant_uuid}: {redis_err}")
+
+    def _cache_idempotency(self, idempotency_key, response_data):
+        if not idempotency_key:
+            return
+        try:
             redis_client.setex(
                 f"join_idempotent:{idempotency_key}",
-                3600,  # 1 hour expiry
-                json.dumps(response_data)
+                3600,
+                json.dumps(response_data),
             )
-        
-        return Response(response_data, status=201)
-
+        except Exception as redis_err:
+            logger.warning(f"Redis idempotency write failed: {redis_err}")
 
     def _send_notification_with_retry(self, session, participant, active_user, platform, max_retries=3):
-        """Send notification with retry logic"""
-        
         for attempt in range(max_retries):
             try:
                 if platform == "telegram":
                     notify_host_telegram(
                         chat_id=session.user.telegram_id,
-                        text=f"{active_user.username} wants to be verified at Table {session.table_number} \n\n platform: {platform}",
+                        text=(
+                            f"{active_user.username} wants to be verified at "
+                            f"Table {session.table_number}\n\nplatform: {platform}"
+                        ),
                         participant_id=participant.id,
                         session=session,
                     )
                 elif platform == "whatsapp":
                     notify_host_whatsapp(
                         recipient_id=session.user.whatsapp_id,
-                        text=f"{active_user.username} wants to be verified at Table {session.table_number} \n\n platform: {platform}",
+                        text=(
+                            f"{active_user.username} wants to be verified at "
+                            f"Table {session.table_number}\n\nplatform: {platform}"
+                        ),
                         participant_id=participant.id,
                         session=session,
                     )
-                logger.info(f"Notification sent successfully (attempt {attempt+1})")
+                logger.info(f"Notification sent successfully (attempt {attempt + 1})")
                 return True
-                
+
             except Exception as e:
-                logger.warning(f"Notification attempt {attempt+1} failed: {e}")
+                logger.warning(f"Notification attempt {attempt + 1} failed: {e}")
                 if attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)  # Exponential backoff: 1s, 2s, 4s
+                    time.sleep(2 ** attempt)
                 else:
                     return False
         return False
 
+
 request_to_join_table_api_view = RequestJoinTableAPIView.as_view()
-
-
-
-# Table	Host	Participants	Items	Total	Status	Action
-# Table 5	Alex	4 joined	12 items	₦38,700	🟢 Paid	View
-# Table 3	Sandra	2 joined	5 items	₦15,000	🟡 Awaiting Payment	View
-# Table 7	Tunde	0 joined	3 items	₦8,000	🟢 Paid	View
-
 
 
 
 class RespondToJoinRequestAPIView(APIView):
     """
     POST /api/dine-in/respond-join-request/
-    Called when host taps Accept/Decline button from PTB/pywa callback
     """
 
-    @transaction.atomic
     def post(self, request):
         host_user_id = request.data.get('host_user_id')
         participant_id = request.data.get('participant_id')
         action = (request.data.get('action') or "").lower()
         platform = (request.data.get('platform') or "").lower()
 
-        # ========== VALIDATION ==========
         if not all([host_user_id, participant_id, action]):
-            return Response({
-                "success": False,
-                "error": "Missing required fields",
-                "code": "MISSING_FIELDS"
-            }, status=400)
+            return Response({"success": False, "error": "Missing required fields", "code": "MISSING_FIELDS"}, status=400)
 
         if platform not in ('telegram', 'whatsapp'):
-            return Response({
-                "success": False,
-                "error": "Invalid platform",
-                "code": "INVALID_PLATFORM"
-            }, status=400)
+            return Response({"success": False, "error": "Invalid platform", "code": "INVALID_PLATFORM"}, status=400)
 
         if action not in ('accept', 'decline'):
-            return Response({
-                "success": False,
-                "error": "Invalid action",
-                "code": "INVALID_ACTION"
-            }, status=400)
+            return Response({"success": False, "error": "Invalid action", "code": "INVALID_ACTION"}, status=400)
 
-        # ========== FIND PARTICIPANT ==========
-        try:
-            participant = DineInSessionParticipant.objects.select_for_update(
-                of=('self',) # of=('self',)  tells Postgres: "Lock only DineInSessionParticipant — don't try to lock the joined rows."
-            ).select_related(
-                'session', 'session__user', 'user'
-            ).filter(
-                id=participant_id,
-            ).first()
-        except Exception as e:
-            logger.exception(f"Error fetching participant: {e}")
-            return Response({
-                "success": False,
-                "error": "Server error",
-                "code": "SERVER_ERROR"
-            }, status=500)
+        # ─── 1. FAST READ WITHOUT LOCK ───
+        participant = (
+            DineInSessionParticipant.objects
+            .select_related('session', 'session__user', 'user')
+            .filter(id=participant_id)
+            .first()
+        )
 
         if not participant:
+            return Response({"success": False, "error": "Request not found", "code": "NOT_FOUND"}, status=404)
+
+        if participant.is_host:
             return Response({
                 "success": False,
-                "error": "Request not found",
-                "code": "NOT_FOUND"
-            }, status=404)
+                "error": "Host participant cannot be accepted, declined, or removed.",
+                "code": "HOST_PROTECTED",
+            }, status=403)
 
-        # ========== CHECK STATUS ==========
         if participant.status != 'pending':
             return Response({
                 "success": False,
                 "error": f"Request already {participant.status}",
                 "code": "ALREADY_RESOLVED",
-                "status": participant.status
+                "status": participant.status,
             }, status=409)
 
-        session = participant.session
+        dine_session = participant.session
 
-        # ========== VERIFY HOST ==========
+        if not dine_session.user:
+            return Response({"success": False, "error": "Session host is missing.", "code": "SESSION_INVALID"}, status=400)
+
+        # ─── 2. VERIFY HOST IDENTITY ───
         is_host = False
         if platform == 'telegram':
-            is_host = session.user.telegram_id == int(host_user_id)
+            is_host = dine_session.user.telegram_id == int(host_user_id)
         elif platform == 'whatsapp':
-            is_host = session.user.whatsapp_id == str(host_user_id)
+            is_host = str(dine_session.user.whatsapp_id) == str(host_user_id)
 
         if not is_host:
-            logger.warning(f"Non-host user {host_user_id} tried to respond to request {participant_id}")
             return Response({
                 "success": False,
                 "error": "Only the host can respond to this request",
-                "code": "NOT_HOST"
+                "code": "NOT_HOST",
             }, status=403)
 
-        # ========== APPLY ACTION ==========
+        # ─── 3. NARROW ATOMIC: LOCK + RE-CHECK + WRITE ───
         try:
-            if action == 'accept':
-                participant.accept()
-                redis_client.set(
-                    f"join:{participant.id}",
-                    json.dumps({
-                        "status": "accepted",
-                        "session_id": session.session_id,
-                        "table_number": session.table_number,
-                    }),
-                    ex=86400
+            with transaction.atomic():
+                locked_participant = (
+                    DineInSessionParticipant.objects
+                    .select_for_update(of=('self',))
+                    .select_related('session')
+                    .get(id=participant_id)
                 )
 
-            elif action == 'decline':
-                participant.decline()
-                redis_client.set(
-                    f"join:{participant.id}",
-                    json.dumps({
+                # Re-check under lock
+                if locked_participant.is_host:
+                    return Response({
+                        "success": False,
+                        "error": "Host participant cannot be modified.",
+                        "code": "HOST_PROTECTED",
+                    }, status=403)
+
+                if locked_participant.status != 'pending':
+                    return Response({
+                        "success": False,
+                        "error": f"Request already {locked_participant.status}",
+                        "code": "ALREADY_RESOLVED",
+                        "status": locked_participant.status,
+                    }, status=409)
+
+                if action == 'accept':
+                    locked_participant.accept()
+                    redis_payload = {
+                        "status": "accepted",
+                        "participant_uuid": locked_participant.participant_uuid,
+                        "table_number": dine_session.table_number,
+                    }
+                else:
+                    locked_participant.decline()
+                    redis_payload = {
                         "status": "declined",
-                        "session_id": None,
-                        "table_number": session.table_number,
-                    }),
-                    ex=86400
-                )
+                        "participant_uuid": None,
+                        "table_number": dine_session.table_number,
+                    }
+
+                participant_uuid = locked_participant.participant_uuid
+
+                # Redis ONLY after commit, isolated from DB outcome
+                def _push_redis():
+                    try:
+                        redis_client.set(
+                            f"join:{participant_uuid}",
+                            json.dumps(redis_payload),
+                            ex=86400,
+                        )
+                    except Exception as redis_err:
+                        logger.warning(f"Redis write failed for {participant_uuid}: {redis_err}")
+
+                transaction.on_commit(_push_redis)
+
+        except IntegrityError:
+            return Response({
+                "success": False,
+                "error": "A participant record already exists for this user and session.",
+                "code": "ACTIVE_CONFLICT",
+            }, status=409)
 
         except Exception as e:
             logger.exception(f"Error applying action: {e}")
-            return Response({
-                "success": False,
-                "error": "Server error",
-                "code": "SERVER_ERROR"
-            }, status=500)
+            return Response({"success": False, "error": "Server error", "code": "SERVER_ERROR"}, status=500)
 
         return Response({
             "success": True,
@@ -743,83 +882,42 @@ respond_to_join_api_view = RespondToJoinRequestAPIView.as_view()
 
 
 
-def sse_join_status(request, restaurant_id, platform, user_id):
+def sse_join_status(request, participant_uuid):
     def event_stream():
         last_status = None
-        
+
         while True:
             try:
-                # 1. Get participant_id
-                participant_id_bytes = redis_client.get(f"join_id:{restaurant_id}:{platform}:{user_id}")
-                
-                if participant_id_bytes is None:
+                join_data_bytes = redis_client.get(f"join:{participant_uuid}")
+
+                if join_data_bytes is None:
                     event_data = {'participant': None, 'error': 'No join request found'}
                     yield f"data: {json.dumps(event_data)}\n\n"
                     break
-                
-                participant_id = participant_id_bytes.decode()
-                
-                # 2. Get the ONE key (status + session_id + table_number)
-                join_data_bytes = redis_client.get(f"join:{participant_id}")
-                
-                if join_data_bytes is None:
-                    event_data = {'status': None, 'error': 'Status not found or expired'}
-                    yield f"data: {json.dumps(event_data)}\n\n"
-                    break
-                
+
                 join_data = json.loads(join_data_bytes.decode())
                 status = join_data.get('status')
-                
-                # 3. Only send if status changed
+
                 if status != last_status:
                     last_status = status
-                    
-                    # Send full payload — status + session_id + table_number
                     event_data = {
                         'status': status,
-                        'participant_id': participant_id,
-                        'session_id': join_data.get('session_id'),
+                        'participant_uuid': join_data.get('participant_uuid'),
                         'table_number': join_data.get('table_number'),
                     }
                     yield f"data: {json.dumps(event_data)}\n\n"
-                    
+
                     if status in ['accepted', 'declined']:
                         break
-                
+
                 time.sleep(1)
-                
+
             except Exception as e:
                 logger.error(f"SSE error: {e}")
-                event_data = {'error': str(e)}
-                yield f"data: {json.dumps(event_data)}\n\n"
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
                 break
-    
+
     response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'
     return response
-
-
-class CheckJoinStatusByUserAPIView(APIView):
-    """
-    GET /restaurants/dine-in/join-status-by-user/<str:restaurant_id>/<str:platform>/<str:user_id>/
-    Mini-app calls this using telegram_id (no participant_id needed)
-    """
-    def get(self, request, restaurant_id, platform, user_id):
-        participant_id_bytes = redis_client.get(f"join_id:{restaurant_id}:{platform}:{user_id}")
-
-        if participant_id_bytes is None:
-            return Response({"found": False, "error": "No join request found for this user"}, status=404)
-
-        participant_id = participant_id_bytes.decode()
-
-        status_bytes = redis_client.get(f"join_status:{participant_id}")
-        if status_bytes is None:
-            return Response({"status": False, "error": "Status not found or expired"}, status=404)
-
-        return Response({
-            "status": status_bytes.decode(),
-            "participant_id": participant_id  # handy if mini-app wants it for the "request again" call
-        })
-
-check_join_status_api_view = CheckJoinStatusByUserAPIView.as_view()

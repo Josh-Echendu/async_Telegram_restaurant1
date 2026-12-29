@@ -14,33 +14,47 @@ from datetime import datetime, timedelta
 redis_client = redis.Redis.from_url(settings.REDIS_URL)
 
 
+
 def create_ledger_entry(session, payment_method):
-    gross = Decimal(str(session.amount_received or session.expected_amount))
+    gross = Decimal(str(session.amount_received or session.expected_amount or 0))
     if gross <= 0:
         return
 
     restaurant = session.restaurant
     business_type = (restaurant.business_type or "").lower()
-    
-    fee = Decimal('0.00')
-    
+
+    vat = Decimal(str(session.vat_amount or 0))
+    bank_fee = Decimal(str(session.bank_fee or 0))
+
+    # Subtotal = Food + delivery (everything except VAT and service fee)
+    subtotal = gross - vat - bank_fee
+
+    commission = Decimal('0.00')
+
     if business_type == 'vendor':
-        
-        # 👇 Use bot_created, fallback to created_at if bot_created is somehow null
         trial_start = restaurant.bot_created or restaurant.created_at
-        
         if trial_start:
-            days_active = (timezone.now().date() - trial_start.date()).days
-
-            # If they are past the 30-day trial, charge the 1%
+            days_active = (timezone.localdate() - trial_start.date()).days
             if days_active >= 30:
-                fee = (gross * Decimal('0.01')).quantize(Decimal('0.01'), rounding=ROUND_UP)
+                commission = (subtotal * Decimal('0.01')).quantize(Decimal('0.01'), rounding=ROUND_UP)
     else:
-        # Restaurants always pay 1%
-        fee = (gross * Decimal('0.01')).quantize(Decimal('0.01'), rounding=ROUND_UP)
+        commission = (subtotal * Decimal('0.01')).quantize(Decimal('0.01'), rounding=ROUND_UP)
 
-    net = gross - fee
-    status = 'pending_payout' if payment_method == 'transfer' else 'pending_invoice'
+    if payment_method == 'transfer':
+
+        # Restaurant gets their food (minus 1%) + full VAT.
+        # Platform keeps commission + bank_fee (Squad fee comes out of bank_fee externally).
+        restaurant_payout = (subtotal - commission) + vat
+        platform_fee = commission + bank_fee
+        net_amount = restaurant_payout
+        status = 'pending_payout'
+    else:
+        # Cash / POS: restaurant already holds gross.
+        # Restaurant owes platform = 1% commission + bank_fee service fee.
+        amount_owed_to_platform = commission + bank_fee
+        platform_fee = amount_owed_to_platform
+        net_amount = Decimal('0.00')  # no payout from platform
+        status = 'pending_invoice'
 
     LedgerEntry.objects.get_or_create(
         checkout_session=session,
@@ -48,14 +62,15 @@ def create_ledger_entry(session, payment_method):
             'restaurant': restaurant,
             'payment_method': payment_method,
             'gross_amount': gross,
-            'platform_fee': fee,
-            'net_amount': net,
-            'status': status
+            'platform_fee': platform_fee,
+            'net_amount': net_amount,
+            'status': status,
         }
     )
 
 
 
+from django.utils.dateparse import parse_datetime
 
 @transaction.atomic
 def process_squad_payment_status(session, squad_status, amount_received=None, webhook_payload=None):
@@ -67,12 +82,12 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
         return False
 
     squad_status = squad_status.lower()
-    
+
     # Idempotency check
     if session.payment_status == 'paid':
         return True
 
-    if squad_status and squad_status == 'expired':
+    if squad_status == 'expired':
         latest_status, amount_received, rows = check_squad_transaction_status(session.transaction_reference)
         if latest_status == 'success':
             squad_status = 'success'
@@ -82,23 +97,43 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
         session.webhook_payload = webhook_payload
 
     if squad_status == 'success':
+
         now = timezone.now()
         session.payment_status = 'paid'
         session.payment_in_progress = False
         session.paid_at = now
-        
+
         if amount_received:
             session.amount_received = Decimal(str(amount_received))
-            
+        else:
+            session.amount_received = Decimal(str(session.expected_amount))
+
+            # Use webhook_payload (works for both expired fallback and requery API)
+            if isinstance(webhook_payload, list):
+                paid_at_str = next(
+                    (
+                        row.get('created_at')
+                        for row in webhook_payload
+                        if (row.get('transaction_status') or '').lower() == 'success'
+                    ),
+                    None,
+                )
+                if paid_at_str:
+
+                    # parse_datetime() converts that string into a Python datetime object:
+                    parsed = parse_datetime(paid_at_str)
+                    if parsed:
+                        session.paid_at = parsed
+
         session.is_active = False
         session.bank_choice = 'squad'
         session.transaction_type = 'transfer'
-        
+
         session.save(update_fields=[
-            'payment_status', 'payment_in_progress', 'webhook_payload', 
+            'payment_status', 'payment_in_progress', 'webhook_payload',
             'paid_at', 'amount_received', 'is_active', 'transaction_type', 'bank_choice'
         ])
-        
+
         # Update all OrderBatches in this session
         OrderBatch.objects.filter(checkout_session=session).update(payment_status='paid')
 

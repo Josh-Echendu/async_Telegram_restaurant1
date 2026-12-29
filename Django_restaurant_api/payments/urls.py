@@ -2,7 +2,7 @@ from django.urls import path
 
 from .views import (
                     dine_in_paymentview, create_payment_session, 
-                    handle_payment_selection_api_view, requery_payment_status_api_view, save_pos_cash_api_view, sse_payment_status, squad_webhook,
+                    handle_payment_selection_api_view, requery_payment_status_api_view, save_pos_cash_waiter_api_view, sse_payment_status, squad_webhook,
                     pay_invoice_view, create_invoice_payment_api_view, delivery_receipt_view, requery_invoice_status_api_view
                     )   
 
@@ -33,5 +33,5 @@ urlpatterns = [
     ),
     
     path('api/handle-payment-selection/', handle_payment_selection_api_view, name='handle-payment-selection'),
-    path('api/save-pos-cash/', save_pos_cash_api_view, name='save-pos-cash'),
+    path('api/save-pos-cash/', save_pos_cash_waiter_api_view, name='save-pos-cash'),
 ]

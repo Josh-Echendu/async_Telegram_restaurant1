@@ -289,7 +289,7 @@
 
             try {
                 const body = new FormData();
-                body.append('session_id', this.paySession.id);
+                body.append('session_id', this.paySession.checkout_session_id);
                 body.append('payment_method', this.payMethod);
 
                 const response = await axios.post(
@@ -342,64 +342,36 @@
         </span>
     </div>
 
-    <!-- ==================== TAB FILTER ==================== -->
-    <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-3 sm:p-4">
-        <div class="flex items-center gap-2 flex-wrap">
+    <!-- ==================== CALENDAR / DATE FILTER ==================== -->
+    <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 sm:p-5">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div class="flex items-center gap-3">
+                <div class="relative">
+                    <i class="fas fa-calendar-alt absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"></i>
+                    <input
+                        type="date"
+                        id="dateFilter"
+                        name="date"
+                        value="{{ selected_date|default:'' }}"
+                        onchange="filterByDate(this.value)"
+                        class="pl-10 pr-4 py-2.5 text-sm font-medium border border-gray-200 rounded-xl bg-white focus:ring-2 focus:ring-indigo-200 focus:border-indigo-400 outline-none transition-all cursor-pointer"
+                    >
+                </div>
+            </div>
 
-            <a href="?status=unpaid"
-               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
-                      {% if status_filter == 'unpaid' %}
-                          bg-gradient-to-br from-amber-500 to-amber-600 text-white shadow-lg shadow-amber-500/30
-                      {% else %}
-                          bg-white border border-gray-200 text-gray-700 hover:bg-amber-50 hover:border-amber-200
-                      {% endif %}">
-                <i class="fas fa-hourglass-half text-xs"></i>
-                <span>Unpaid</span>
-                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
-                             {% if status_filter == 'unpaid' %}bg-white/25 text-white{% else %}bg-amber-100 text-amber-700{% endif %}">
-                    {{ bucket_counts.unpaid }}
-                </span>
-            </a>
-
-            <a href="?status=paid"
-               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
-                      {% if status_filter == 'paid' %}
-                          bg-gradient-to-br from-emerald-500 to-emerald-600 text-white shadow-lg shadow-emerald-500/30
-                      {% else %}
-                          bg-white border border-gray-200 text-gray-700 hover:bg-emerald-50 hover:border-emerald-200
-                      {% endif %}">
-                <i class="fas fa-check-circle text-xs"></i>
-                <span>Paid</span>
-                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
-                             {% if status_filter == 'paid' %}bg-white/25 text-white{% else %}bg-emerald-100 text-emerald-700{% endif %}">
-                    {{ bucket_counts.paid }}
-                </span>
-            </a>
-
-            <a href="?status=cancelled"
-               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
-                      {% if status_filter == 'cancelled' %}
-                          bg-gradient-to-br from-red-500 to-red-600 text-white shadow-lg shadow-red-500/30
-                      {% else %}
-                          bg-white border border-gray-200 text-gray-700 hover:bg-red-50 hover:border-red-200
-                      {% endif %}">
-                <i class="fas fa-ban text-xs"></i>
-                <span>Cancelled</span>
-                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
-                             {% if status_filter == 'cancelled' %}bg-white/25 text-white{% else %}bg-red-100 text-red-700{% endif %}">
-                    {{ bucket_counts.cancelled }}
-                </span>
-            </a>
-
-            <span class="ml-auto text-[11px] font-medium text-gray-400 flex items-center gap-1.5">
-                <i class="far fa-calendar-day"></i>
-                Today only
-            </span>
+            <div class="flex items-center gap-2">
+                <button
+                    type="button"
+                    onclick="filterByDate('{{ today_str }}')"
+                    class="text-xs px-3 py-1.5 rounded-lg font-bold transition-colors {% if selected_date == today_str %}bg-indigo-600 text-white{% else %}bg-white border border-gray-200 text-gray-600 hover:bg-gray-50{% endif %}">
+                    Today
+                </button>
+            </div>
         </div>
     </div>
 
     <!-- ==================== STATS CARDS ==================== -->
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+    <div class="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
 
         <div class="relative bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-lg">
             <div class="absolute -top-8 -right-8 w-28 h-28 bg-gradient-to-br from-emerald-400/20 to-emerald-600/5 rounded-full blur-2xl pointer-events-none"></div>
@@ -407,7 +379,9 @@
                 <span class="w-12 h-12 rounded-xl bg-gradient-to-br from-emerald-500 to-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-500/30">
                     <i class="fas fa-chart-line text-white text-lg"></i>
                 </span>
-                <span class="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">TODAY</span>
+                <span class="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">
+                    {% if selected_date == today_str %}TODAY{% else %}{{ selected_date }}{% endif %}
+                </span>
             </div>
             <p class="text-[11px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider">Total Revenue</p>
             <p class="text-xl sm:text-2xl audit-italic text-gray-900 mt-1">₦{{ total_revenue|default:"0.00"|intcomma }}</p>
@@ -437,6 +411,18 @@
             <p class="text-xl sm:text-2xl audit-italic text-gray-900 mt-1">₦{{ total_transfer|default:"0.00"|intcomma }}</p>
         </div>
 
+        <div class="relative bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-lg">
+            <div class="absolute -top-8 -right-8 w-28 h-28 bg-gradient-to-br from-amber-400/20 to-amber-600/5 rounded-full blur-2xl pointer-events-none"></div>
+            <div class="relative flex items-center justify-between mb-3">
+                <span class="w-12 h-12 rounded-xl bg-gradient-to-br from-amber-500 to-amber-600 flex items-center justify-center shadow-lg shadow-amber-500/30">
+                    <i class="fas fa-percent text-white text-lg"></i>
+                </span>
+                <span class="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full">7.5%</span>
+            </div>
+            <p class="text-[11px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider">VAT Collected</p>
+            <p class="text-xl sm:text-2xl audit-italic text-gray-900 mt-1">₦{{ total_vat|default:"0.00"|intcomma }}</p>
+        </div>
+
         <div class="relative bg-white rounded-2xl p-4 sm:p-5 shadow-sm overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-lg
             {% if suspicious_count > 0 %}border border-red-200 audit-pulse-border{% else %}border border-gray-100{% endif %}">
             <div class="absolute -top-8 -right-8 w-28 h-28 bg-gradient-to-br from-red-400/20 to-red-600/5 rounded-full blur-2xl pointer-events-none"></div>
@@ -452,6 +438,63 @@
 
     </div>
 
+        <!-- ==================== STATUS TABS ==================== -->
+    <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-3 sm:p-4">
+        <div class="flex items-center gap-2 flex-wrap">
+
+            <a href="?status=paid{% if selected_date %}&date={{ selected_date }}{% endif %}"
+               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
+                      {% if status_filter == 'paid' %}
+                          bg-gradient-to-br from-emerald-500 to-emerald-600 text-white shadow-lg shadow-emerald-500/30
+                      {% else %}
+                          bg-white border border-gray-200 text-gray-700 hover:bg-emerald-50 hover:border-emerald-200
+                      {% endif %}">
+                <i class="fas fa-check-circle text-xs"></i>
+                <span>Paid</span>
+                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
+                             {% if status_filter == 'paid' %}bg-white/25 text-white{% else %}bg-emerald-100 text-emerald-700{% endif %}">
+                    {{ bucket_counts.paid }}
+                </span>
+            </a>
+
+            <a href="?status=unpaid{% if selected_date %}&date={{ selected_date }}{% endif %}"
+               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
+                      {% if status_filter == 'unpaid' %}
+                          bg-gradient-to-br from-amber-500 to-amber-600 text-white shadow-lg shadow-amber-500/30
+                      {% else %}
+                          bg-white border border-gray-200 text-gray-700 hover:bg-amber-50 hover:border-amber-200
+                      {% endif %}">
+                <i class="fas fa-hourglass-half text-xs"></i>
+                <span>Unpaid</span>
+                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
+                             {% if status_filter == 'unpaid' %}bg-white/25 text-white{% else %}bg-amber-100 text-amber-700{% endif %}">
+                    {{ bucket_counts.unpaid }}
+                </span>
+            </a>
+
+            <a href="?status=cancelled{% if selected_date %}&date={{ selected_date }}{% endif %}"
+               class="group inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all
+                      {% if status_filter == 'cancelled' %}
+                          bg-gradient-to-br from-red-500 to-red-600 text-white shadow-lg shadow-red-500/30
+                      {% else %}
+                          bg-white border border-gray-200 text-gray-700 hover:bg-red-50 hover:border-red-200
+                      {% endif %}">
+                <i class="fas fa-ban text-xs"></i>
+                <span>Cancelled</span>
+                <span class="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full text-[11px] font-bold
+                             {% if status_filter == 'cancelled' %}bg-white/25 text-white{% else %}bg-red-100 text-red-700{% endif %}">
+                    {{ bucket_counts.cancelled }}
+                </span>
+            </a>
+
+            <span class="ml-auto text-[11px] font-medium text-gray-400 flex items-center gap-1.5">
+                <i class="far fa-calendar-day"></i>
+                {{ selected_date }}
+            </span>
+        </div>
+    </div>
+
+     
     <!-- ==================== AUDIT CARDS GRID ==================== -->
     <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         {% for session in sessions %}
@@ -1175,5 +1218,19 @@
     </div>
 
 </div>
+
+<script>
+    function filterByDate(value) {
+        const urlParams = new URLSearchParams(window.location.search);
+        const status = urlParams.get('status') || '{{ status_filter|default:"unpaid" }}';
+
+        let dateValue = value;
+        if (value === 'today') {
+            dateValue = '{{ today_str }}';
+        }
+
+        window.location.href = `?status=${status}&date=${dateValue}`;
+    }
+</script>
 
 {% endblock %}

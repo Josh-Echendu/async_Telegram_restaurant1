@@ -316,82 +316,108 @@ def process_vendor_billing_cycle(self):
 
 
 
+
 @shared_task(bind=True, max_retries=3)
 @transaction.atomic()
 def generate_monthly_invoices(self):
     logger.info("🚀 Starting monthly invoice generation for RESTAURANTS...")
 
-    today = timezone.now().date()
+    # 2026-12-29  (Date object) 
+    today = timezone.localdate()
 
+    # 2026-12-01  (Date object)
     first_day_this_month = today.replace(day=1)
-    last_month_end = first_day_this_month - timedelta(days=1)
-    last_month_start = last_month_end.replace(day=1) 
 
-    # 👇 ONLY look for restaurants (ignore vendors)
+    # 2026-11-30  (Date object)
+    last_month_end = first_day_this_month - timedelta(days=1)
+    
+    # 2026-11-01  (Date object)
+    last_month_start = last_month_end.replace(day=1)
+
     active_restaurants = (
         LedgerEntry.objects
         .filter(
-            created_at__date__gte=last_month_start, 
+            created_at__date__gte=last_month_start,
             created_at__date__lte=last_month_end,
-            restaurant__business_type='restaurant' # 👈 FILTER
+            restaurant__business_type='restaurant',
         )
         .values_list('restaurant__rid', flat=True)
         .distinct()
     )
 
+    MINIMUM_RETAINER = Decimal('50000.00')
+
     for rid in active_restaurants:
-        restaurant = Restaurant.objects.get(rid=rid)
+        try:
+            with transaction.atomic():
+                restaurant = Restaurant.objects.get(rid=rid)
 
-        # RESTAURANTS: The original retainer + cash/pos math
-        transfer_fees = LedgerEntry.objects.filter(
-            restaurant=restaurant,
-            payment_method='transfer',
-            created_at__date__gte=last_month_start,
-            created_at__date__lte=last_month_end
-        ).aggregate(total=Sum('platform_fee'))['total'] or Decimal('0.00')
+                # Avoid duplicates if task runs twice
+                if AuditInvoice.objects.filter(
+                    restaurant=restaurant,
+                    month=last_month_start,
+                ).exists():
+                    logger.info(f"⏭️ Invoice already exists for {restaurant.rid} — skipping")
+                    continue
 
-        cash_pos_fee = LedgerEntry.objects.filter(
-            restaurant=restaurant,
-            payment_method__in=['cash', 'pos'],
-            status='pending_invoice', 
-            created_at__date__gte=last_month_start,
-            created_at__date__lte=last_month_end
-        ).aggregate(total=Sum('platform_fee'))['total'] or Decimal('0.00')
+                transfer_fees = (
+                    LedgerEntry.objects
+                    .filter(
+                        restaurant=restaurant,
+                        payment_method='transfer',
+                        created_at__date__gte=last_month_start,
+                        created_at__date__lte=last_month_end,
+                    )
+                    .aggregate(total=Sum('platform_fee'))['total']
+                    or Decimal('0.00')
+                )
 
-        total_fees = transfer_fees + cash_pos_fee
+                cash_pos_entries = LedgerEntry.objects.filter(
+                    restaurant=restaurant,
+                    payment_method__in=['cash', 'pos'],
+                    status='pending_invoice',
+                    created_at__date__gte=last_month_start,
+                    created_at__date__lte=last_month_end,
+                )
 
-        MINIMUM_RETAINER = Decimal('50000.00')
-        retainer_shortfall = Decimal('0.00')
+                cash_pos_fee = (
+                    cash_pos_entries.aggregate(total=Sum('platform_fee'))['total']
+                    or Decimal('0.00')
+                )
 
-        if total_fees < MINIMUM_RETAINER:
-            retainer_shortfall = MINIMUM_RETAINER - total_fees
+                total_fees = transfer_fees + cash_pos_fee
 
-        amount_to_invoice = cash_pos_fee + retainer_shortfall
+                retainer_shortfall = Decimal('0.00')
+                if total_fees < MINIMUM_RETAINER:
+                    retainer_shortfall = MINIMUM_RETAINER - total_fees
 
-        if amount_to_invoice <= 0:
-            continue # They owe nothing
+                amount_to_invoice = cash_pos_fee + retainer_shortfall
 
-        # Create the Invoice
-        AuditInvoice.objects.create(
-            restaurant=restaurant,
-            month=last_month_start,
-            cash_pos_fee=cash_pos_fee,
-            retainer_shortfall=retainer_shortfall,
-            total_amount_due=amount_to_invoice,
-            due_date=today + timedelta(days=7)
-        )
+                if amount_to_invoice > 0:
+                    AuditInvoice.objects.create(
+                        restaurant=restaurant,
+                        month=last_month_start,
+                        cash_pos_fee=cash_pos_fee,
+                        retainer_shortfall=retainer_shortfall,
+                        total_amount_due=amount_to_invoice,
+                        due_date=today + timedelta(days=7),
+                    )
+                    logger.info(
+                        f"📄 Invoice created for {restaurant.rid}: "
+                        f"₦{amount_to_invoice} "
+                        f"(cash_pos={cash_pos_fee}, shortfall={retainer_shortfall})"
+                    )
+                else:
+                    logger.info(f"✅ {restaurant.rid} owes nothing this month")
 
-        # Mark Cash/POS as invoiced
-        LedgerEntry.objects.filter(
-            restaurant=restaurant,
-            payment_method__in=['cash', 'pos'],
-            status='pending_invoice',
-            created_at__date__gte=last_month_start,
-            created_at__date__lte=last_month_end
-        ).update(status='invoiced')
+                # Always mark pending cash/pos entries as invoiced,
+                # even if fee happened to be zero, so they don't linger.
+                cash_pos_entries.update(status='invoiced')
 
-        logger.info(f"📄 Generated invoice for Restaurant {restaurant.rid}: ₦{amount_to_invoice}")
-
+        except Exception as e:
+            logger.exception(f"❌ Failed generating invoice for {rid}: {e}")
+            # Optional: continue to next restaurant instead of aborting all
+            continue
 
 import logging
 

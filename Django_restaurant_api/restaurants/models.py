@@ -734,8 +734,16 @@ class DineInSessionParticipant(models.Model):
         ('declined', 'Declined by host'),
         ('removed', 'Removed after being accepted'),
     )
-    
-    pat_id = ShortUUIDField(unique=True, prefix='pat', length=10, max_length=20, alphabet=ALPHABET, db_index=True)
+
+
+    participant_uuid = ShortUUIDField(length=35, db_index=True, alphabet=ALPHABET, null=True, blank=True, unique=True,
+        help_text="Public capability token used to authenticate participant dine-in actions.",
+    )
+
+    is_host = models.BooleanField(default=False, db_index=True, 
+        help_text="True for the table host; False for guests.",
+    )
+
     session = models.ForeignKey(DineInOTPSession, on_delete=models.CASCADE, related_name='participants', db_index=True)
     user = models.ForeignKey('userAuths.TelegramUser', on_delete=models.CASCADE, db_index=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
@@ -746,17 +754,29 @@ class DineInSessionParticipant(models.Model):
     resolved_at = models.DateTimeField(null=True, blank=True)
     removed_at = models.DateTimeField(null=True, blank=True)
 
+
     class Meta:
         constraints = [
+            # Only one ACTIVE row (pending or accepted) per user per session.
+            # Removed/declined rows do not block a later re-apply.
             models.UniqueConstraint(
                 fields=['session', 'user'],
-                condition=Q(status='pending'),
-                name='unique_pending_request_per_user_per_session'
-            )
+                condition=Q(status__in=['pending', 'accepted']),
+                name='unique_active_participant_per_user_per_session',
+            ),
+
+            # For a given session, there can be at most one row where is_host=True.
+            models.UniqueConstraint(
+                fields=['session'],
+                condition=Q(is_host=True),
+                name='unique_host_per_session',
+            ),
         ]
         indexes = [
             models.Index(fields=['session', 'status']),
+            models.Index(fields=['participant_uuid']),
         ]
+
 
     def accept(self):
         self.status = 'accepted'
@@ -773,6 +793,10 @@ class DineInSessionParticipant(models.Model):
         self.removed_at = timezone.now()
         self.save(update_fields=['status', 'removed_at'])
 
+    def save(self, *args, **kwargs):
+        if not self.participant_uuid:
+            self.participant_uuid = shortuuid.uuid(alphabet=ALPHABET)
+        super().save(*args, **kwargs)
 
 
 class AuditLog(models.Model):

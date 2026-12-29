@@ -30,7 +30,7 @@ from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.views import APIView
 from django.shortcuts import get_object_or_404
 from django.core.cache import cache
-from django.db.models import OuterRef, Subquery, Sum, Value, F
+from django.db.models import OuterRef, Subquery, Sum, Value, F, Q
 from django.db.models.functions import Coalesce
 from django.http import Http404
 from rest_framework import status
@@ -40,7 +40,7 @@ from .throttles import TelegramWhatsappScopedThrottle  # import the custom throt
 from .virtual_account import initiate_dynamic_virtual_account
 from dateutil import parser
 from django.conf import settings
-from restaurants.models import DineInOTPSession
+from restaurants.models import DineInOTPSession, DineInSessionParticipant
 import secrets
 
 import logging
@@ -49,10 +49,10 @@ logger = logging.getLogger(__name__)
 
 def restaurant_detail(request, restaurant_id):
     platform = request.session.get('platform') or request.GET.get("platform")
+    participant_uuid = request.GET.get('p')
     
     user_id = None
     mode = None
-    table_number = None
     
     # ✅ Get restaurant FIRST (needed for both platforms)
     restaurant = get_object_or_404(Restaurant.objects.only('max_tables'), rid=restaurant_id)
@@ -86,11 +86,10 @@ def restaurant_detail(request, restaurant_id):
         "mode": mode,
         "platform": platform,
         "restaurant_id": restaurant_id,
-        "table_number": table_number,
         "user_id": user_id,
         'max_tables': restaurant.max_tables or 10,  # ✅ Now restaurant always exists!
         'business_type': restaurant.business_type,  # ✅ Now restaurant always exists!
-        'fincra_public_key': 'pk_test_NmFlODQ4MzdiNTE0YTIzMjJhNDBjODUwOjoxNDMyNDc=',  # ✅ Pass FINCRA public key to template
+        'participant': participant_uuid
     }
     print("context: ", context)
 
@@ -104,7 +103,6 @@ class CategoryListApiView(ListAPIView):
     pagination_class = None  # No pagination, we want all categories
 
     def list(self, request, *args, **kwargs):
-        session_id = request.headers.get("X-Session-ID")
         restaurant_id = self.kwargs.get("restaurant_id")
         mode = request.GET.get('mode')
 
@@ -116,34 +114,58 @@ class CategoryListApiView(ListAPIView):
 
         restaurant = (
             get_object_or_404(
-                Restaurant.objects.only('name', 'business_type', 'service_mode', 'image'),
+                Restaurant.objects.only('id', 'name', 'business_type', 'service_mode', 'image'),
                 rid=restaurant_id
             )
         )
         
         business_type = (restaurant.business_type or "").lower()
 
-        # Session validation for restaurant that has dine-in
+        participant_uuid = request.headers.get("X-Participant-UUID")
         if mode == 'dine_in' and business_type == 'restaurant':
-            if not session_id:
+            if not participant_uuid:
                 return Response({
-                    "error": "Session is required for dine-in",
-                    "session": False
+                    "error": "Participant token is required for dine-in.",
+                    "code": "NOT_ACCEPTED",
+                    "session": False,
                 }, status=401)
-            
-            session = DineInOTPSession.objects.filter(
-                session_id=session_id,
-                restaurant=restaurant,
-                status='verified',
-                participants__status='accepted',
 
-            ).only('session_id').first()
+            participant = (
+                DineInSessionParticipant.objects
+                .select_related('session')
+                .filter(participant_uuid=participant_uuid)
+                .first()
+            )
 
-            if not session:
+            if not participant:
                 return Response({
-                    "error": "Invalid or expired session",
-                    "session": False
-                    }, status=401)
+                    "error": "Invalid participant.",
+                    "code": "NOT_ACCEPTED",
+                    "session": False,
+                }, status=401)
+
+            if participant.status == 'removed':
+                return Response({
+                    "error": "You were removed from this table.",
+                    "code": "PARTICIPANT_REMOVED",
+                    "session": False,
+                }, status=403)
+
+            if participant.status != 'accepted':
+                return Response({
+                    "error": "You are not accepted at this table.",
+                    "code": "NOT_ACCEPTED",
+                    "session": False,
+                }, status=403)
+
+            dine_session = participant.session
+
+            if dine_session.status != 'verified' or dine_session.restaurant_id != restaurant.id:
+                return Response({
+                    "error": "Invalid or expired session.",
+                    "code": "SESSION_INVALID",
+                    "session": False,
+                }, status=401)
 
         categories = Category.objects.filter(restaurant=restaurant)
         serializers = CategorySerializer(categories, many=True)
@@ -162,16 +184,6 @@ class CategoryListApiView(ListAPIView):
 
 category_list_api_view = CategoryListApiView.as_view()
 
-
-# OuterRef → used inside a Subquery to refer to a field from the outer/main query.
-# Subquery → lets you embed a query inside another query, basically “I want this small query’s result for each row of my main query.”
-
-# Custom pagination for Telegram bot
-class TelegramLimitOffsetPagination(LimitOffsetPagination):
-    default_limit = 9      # how many items per "page"
-    max_limit = 9          # max items the bot can fetch at once
-
-
 class CategoryProductsApiView(ListAPIView):
     queryset = Product.objects.filter(is_active=True)
     serializer_class = ProductSerializer
@@ -182,36 +194,60 @@ class CategoryProductsApiView(ListAPIView):
         if mode:
             mode = mode.lower()
 
-        session_id = request.headers.get("X-Session-ID")
-        print('session_id: ', session_id)
         restaurant_id = self.kwargs.get("restaurant_id")
         category_id = self.kwargs.get("category_id")
 
         if not restaurant_id:
             return Response({"error": "Restaurant is missing"}, status=404)
 
-        restaurant = get_object_or_404(Restaurant.objects.only('rid', 'business_type'), rid=restaurant_id)
+        restaurant = get_object_or_404(Restaurant.objects.only('id', 'rid', 'business_type'), rid=restaurant_id)
         business_type = (restaurant.business_type or "").lower()
 
         # Session validation for dine-in
+        participant_uuid = request.headers.get("X-Participant-UUID")
+    
         if mode == 'dine_in' and business_type == 'restaurant':
-            if not session_id:
+            if not participant_uuid:
                 return Response({
-                    "error": "Session ID required for dine-in",
-                    "session": False
+                    "error": "Participant token required for dine-in.",
+                    "code": "NOT_ACCEPTED",
+                    "session": False,
                 }, status=401)
-            
-            session = DineInOTPSession.objects.filter(
-                session_id=session_id,
-                restaurant__rid=restaurant_id,
-                status='verified',
-                participants__status='accepted',
-            ).only('session_id').first()
 
-            if not session:
+            participant = (
+                DineInSessionParticipant.objects
+                .select_related('session')
+                .filter(participant_uuid=participant_uuid)
+                .first()
+            )
+
+            if not participant:
                 return Response({
-                    "error": "Invalid or expired session",
-                    "session": False
+                    "error": "Invalid participant token.",
+                    "code": "NOT_ACCEPTED",
+                    "session": False,
+                }, status=401)
+
+            if participant.status == 'removed':
+                return Response({
+                    "error": "You were removed from this table.",
+                    "code": "PARTICIPANT_REMOVED",
+                    "session": False,
+                }, status=403)
+
+            if participant.status != 'accepted':
+                return Response({
+                    "error": "You are not accepted at this table.",
+                    "code": "NOT_ACCEPTED",
+                    "session": False,
+                }, status=403)
+
+            dine_session = participant.session
+            if dine_session.status != 'verified' or dine_session.restaurant_id != restaurant.id:
+                return Response({
+                    "error": "Invalid or expired session.",
+                    "code": "SESSION_INVALID",
+                    "session": False,
                 }, status=401)
 
         # ✅ Get all products with BOTH annotations
@@ -712,12 +748,8 @@ class OrderBatchListCreateAPIView(APIView):
                 product = product_map.get(item.get('pid'))
                 qty = max(1, int(item.get("quantity", 1)))
                 total_price += product.price * qty
-            
-            amounts = calculate_payment_amounts(total_price, service_mode, restaurant)
-            print("full amounts: ", amounts)
-            print("total_price_123: ", total_price)
 
-            session, final_amount, error_message = self.create_order_session(
+            checkout_session, final_amount, error_message = self.create_order_session(
                 dine_session=request.dine_session if hasattr(request, 'dine_session') else None,
                 restaurant=restaurant,
                 user=user,
@@ -725,8 +757,6 @@ class OrderBatchListCreateAPIView(APIView):
                 delivery_info=delivery_info,
                 platform=platform,
                 delivery_fee=delivery_fee ,
-                amounts=amounts,
-                business_type=business_type
             )
 
             # ✅ FIX: Check error_message directly
@@ -737,7 +767,7 @@ class OrderBatchListCreateAPIView(APIView):
             
             # 👇 KEEP THIS: Delete the old batch so the sum is always accurate
             if service_mode == 'delivery':
-                OrderBatch.objects.filter(checkout_session=session).delete()
+                OrderBatch.objects.filter(checkout_session=checkout_session).delete()
 
             # CheckoutSession (ses8F21)
                 # ├── OrderBatch A91X2
@@ -745,7 +775,7 @@ class OrderBatchListCreateAPIView(APIView):
                 # └── OrderBatch K91PQ
             # 5️⃣ 🔥 Idempotent create
             order_batch = OrderBatch.objects.create(
-                checkout_session=session,
+                checkout_session=checkout_session,
                 restaurant=restaurant,
                 removed_cart_items=removed_items,
                 idempotency_key=idempotency_key,
@@ -754,7 +784,7 @@ class OrderBatchListCreateAPIView(APIView):
                 status='pending', # kitchen status
                 payment_status='unpaid',  # payment workflow,
                 platform=platform,
-                dine_in_table_number=None if business_type == 'hotel' else table_number
+                dine_in_table_number=None if business_type == 'delivery' else table_number
             )
 
             # 6️⃣ Create OrderBatchItems
@@ -784,7 +814,7 @@ class OrderBatchListCreateAPIView(APIView):
                     redis_key = f"whatsapp_dine_user_session:{restaurant.rid}:{user.whatsapp_id}"
                                 
                 data = json.dumps({
-                    "session_id": session.session_id,
+                    "session_id": checkout_session.session_id,
                     "restaurant_id": restaurant.rid,
                     "platform": platform,
 
@@ -792,7 +822,7 @@ class OrderBatchListCreateAPIView(APIView):
 
                 # ✅ Store with expiry (24 hours)
                 redis_client.setex(redis_key, 86400, data)  # 86400 seconds = 24 hours
-                print(f"✅ Stored session {session.session_id} in Redis for user {user.telegram_id or user.whatsapp_id}")
+                print(f"✅ Stored session {checkout_session.session_id} in Redis for user {user.telegram_id or user.whatsapp_id}")
             
                 data = {
                     "success": True,
@@ -808,12 +838,12 @@ class OrderBatchListCreateAPIView(APIView):
                 data = {
                     "success": True,
                     "message": "Order batch created successfully",
-                    "session_id": session.session_id,
                     "removed_items": removed_items,
                     "final_amount": final_amount,
                 }
                 
-                return Response(data, status=status.HTTP_201_CREATED)            
+                return Response(data, status=status.HTTP_201_CREATED)      
+                  
         except IntegrityError:
             # Transaction is broken — cannot query. Return a clean 409.
             return Response(
@@ -840,8 +870,7 @@ class OrderBatchListCreateAPIView(APIView):
 
     # 3. In your order creation logic
     def create_order_session(
-            self, restaurant, user, service_mode, platform,
-            amounts, business_type, dine_session=None,
+            self, restaurant, user, service_mode, platform, dine_session=None,
             delivery_info=None, delivery_fee=None
         ):
 
@@ -891,9 +920,6 @@ class OrderBatchListCreateAPIView(APIView):
                 session.save()
 
 
-
-
-
         else:  # DINE_IN MODE (Restaurant or Hotel)
                 
             # Restaurant dine-in: Reuse active session (postpay, multiple orders)
@@ -920,34 +946,9 @@ class OrderBatchListCreateAPIView(APIView):
                 )
 
         return session, final_amount, None
-    
-
-def save_session_with_unique_reference(session, max_retries=3):
-    """Save session with retry on transaction_reference collision."""
-    
-    for attempt in range(max_retries):
-        try:
-            session.transaction_reference = generate_transaction_reference(session.session_id)
-            session.save(update_fields=['transaction_reference'])
-            return session
-        except IntegrityError:
-            if attempt == max_retries - 1:
-                raise
-            # Generate a new reference and retry
-            continue
-    return session
 
 orderbatch_list_create_view =  OrderBatchListCreateAPIView.as_view()
 
-
-
-
-
-
-from django.db.models import Q
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from django.shortcuts import get_object_or_404
 
 class CheckPaymentSessionAPIView(APIView):
 
@@ -955,50 +956,189 @@ class CheckPaymentSessionAPIView(APIView):
         user_id = request.data.get("user_id")
         restaurant_id = request.data.get("restaurant_id")
         platform = (request.data.get("platform") or "").lower()
-        print("request data checkpayment: ", request.data)
+
+        if not all([user_id, restaurant_id, platform]):
+            return Response({"error": "Missing required fields"}, status=400)
 
         restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
 
-        user = None
         if platform == 'telegram':
-            user = TelegramUser.objects.get(telegram_id=user_id)
+            user = TelegramUser.objects.filter(telegram_id=user_id).first()
         elif platform == 'whatsapp':
-            user = TelegramUser.objects.get(whatsapp_id=user_id)
+            user = TelegramUser.objects.filter(whatsapp_id=user_id).first()
+        else:
+            return Response({"error": "Invalid platform"}, status=400)
+
+        if not user:
+            return Response({"error": "User not found"}, status=404)
 
         membership_exists = RestaurantMembership.objects.filter(
             customer_user=user,
-            restaurant=restaurant
+            restaurant=restaurant,
         ).exists()
-        
+
         if not membership_exists:
             return Response({"error": "User not linked to this restaurant"}, status=404)
 
-        # Check if the user is the host OR an accepted participant
-        active_payment = CheckoutSession.objects.filter(
-            Q(dine_session__user=user) | 
-            Q(dine_session__participants__user=user, dine_session__participants__status='accepted'),
-            restaurant=restaurant,
-            is_active=True,
-            service_mode='dine_in',
-            payment_in_progress=True
-        ).select_related('dine_session').first()
-        print("active_payment: ", active_payment)
+        # ─── 1. CHECK PAYMENT IN PROGRESS FIRST ───
+        active_payment = (
+            CheckoutSession.objects
+            .filter(
+                Q(dine_session__user=user)
+                | Q(
+                    dine_session__participants__user=user,
+                    dine_session__participants__status='accepted',
+                ),
+                restaurant=restaurant,
+                is_active=True,
+                service_mode='dine_in',
+                payment_in_progress=True,
+            )
+            .select_related('dine_session')
+            .distinct()
+            .first()
+        )
 
-        # 👇 SAFE RETURN: Check if active_payment exists before accessing fields
         if active_payment:
+            dine_session = active_payment.dine_session
+
+            participant = (
+                DineInSessionParticipant.objects
+                .filter(
+                    session=dine_session,
+                    user=user,
+                    status='accepted',
+                )
+                .only('participant_uuid', 'is_host')
+                .first()
+            )
+
             return Response({
                 "has_active_payment": True,
-                "session_id": active_payment.dine_session.session_id,
-                "table_number": active_payment.dine_session.table_number # Get table number from the OTP session
+                "is_verified": True,
+                "session_id": None,
+                "participant_uuid": participant.participant_uuid if participant else None,
+                "is_host": participant.is_host if participant else False,
+                "table_number": dine_session.table_number,
             })
-        
+
+        # ─── 2. NO PAYMENT IN PROGRESS → CHECK ACCEPTED PARTICIPANT ON VERIFIED TABLE ───
+        participant = (
+            DineInSessionParticipant.objects
+            .select_related('session')
+            .filter(
+                user=user,
+                status='accepted',
+                session__restaurant=restaurant,
+                session__status='verified',
+            )
+            .order_by('-id')
+            .first()
+        )
+
+        if participant:
+            return Response({
+                "has_active_payment": False,
+                "is_verified": True,
+                "session_id": None,
+                "participant_uuid": participant.participant_uuid,
+                "is_host": participant.is_host,
+                "table_number": participant.session.table_number,
+            })
+
+        # ─── 3. NOTHING FOUND ───
         return Response({
             "has_active_payment": False,
+            "is_verified": False,
             "session_id": None,
-            "table_number": None
+            "participant_uuid": None,
+            "is_host": False,
+            "table_number": None,
         })
 
+
 check_payment_session_api_view = CheckPaymentSessionAPIView.as_view()
+
+
+# class CheckPaymentSessionAPIView(APIView):
+
+#     def post(self, request):
+#         user_id = request.data.get("user_id")
+#         restaurant_id = request.data.get("restaurant_id")
+#         platform = (request.data.get("platform") or "").lower()
+
+#         if not all([user_id, restaurant_id, platform]):
+#             return Response({"error": "Missing required fields"}, status=400)
+
+#         restaurant = get_object_or_404(Restaurant, rid=restaurant_id)
+
+#         if platform == 'telegram':
+#             user = TelegramUser.objects.filter(telegram_id=user_id).first()
+#         elif platform == 'whatsapp':
+#             user = TelegramUser.objects.filter(whatsapp_id=user_id).first()
+#         else:
+#             return Response({"error": "Invalid platform"}, status=400)
+
+#         if not user:
+#             return Response({"error": "User not found"}, status=404)
+
+#         membership_exists = RestaurantMembership.objects.filter(
+#             customer_user=user,
+#             restaurant=restaurant,
+#         ).exists()
+
+#         if not membership_exists:
+#             return Response({"error": "User not linked to this restaurant"}, status=404)
+
+#         active_payment = (
+#             CheckoutSession.objects
+#             .filter(
+#                 Q(dine_session__user=user)
+#                 | Q(
+#                     dine_session__participants__user=user,
+#                     dine_session__participants__status='accepted',
+#                 ),
+#                 restaurant=restaurant,
+#                 is_active=True,
+#                 service_mode='dine_in',
+#                 payment_in_progress=True,
+#             )
+#             .select_related('dine_session')
+#             .distinct()
+#             .first()
+#         )
+
+#         if not active_payment:
+#             return Response({
+#                 "has_active_payment": False,
+#                 "session_id": None,
+#                 "participant_uuid": None,
+#                 "is_host": False,
+#                 "table_number": None,
+#             })
+
+#         participant = (
+#             DineInSessionParticipant.objects
+#             .filter(
+#                 session=active_payment.dine_session,
+#                 user=user,
+#                 status='accepted',
+#             )
+#             .only('participant_uuid', 'is_host')
+#             .first()
+#         )
+
+#         return Response({
+#             "has_active_payment": True,
+#             "session_id": None,
+#             "participant_uuid": participant.participant_uuid if participant else None,
+#             "is_host": participant.is_host if participant else False,
+#             "table_number": active_payment.dine_session.table_number,
+#         })
+
+# check_payment_session_api_view = CheckPaymentSessionAPIView.as_view()
+
+
 
 
 class UpdateBatchStatusAPIView(APIView):

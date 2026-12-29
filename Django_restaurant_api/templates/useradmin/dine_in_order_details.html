@@ -167,32 +167,32 @@
     </div>
     {% endif %}
 
-    <!-- ==================== DECLINED USERS WITH ORDERS ==================== -->
-    <!-- {% if declined_participants %}
-    <div class="bg-white rounded-2xl shadow-sm border border-red-100 overflow-hidden">
-        <div class="px-4 sm:px-6 py-3 border-b border-red-100 bg-red-50/50">
-            <h3 class="text-sm font-bold text-red-900 flex items-center gap-2">
-                <i class="fas fa-user-slash text-red-600"></i>
-                Declined Users with Orders
+    <!-- ==================== REMOVED PARTICIPANTS WITH ORDERS ==================== -->
+    {% if removed_participants %}
+    <div class="bg-white rounded-2xl shadow-sm border border-rose-100 overflow-hidden">
+        <div class="px-4 sm:px-6 py-3 border-b border-rose-100 bg-rose-50/50">
+            <h3 class="text-sm font-bold text-rose-900 flex items-center gap-2">
+                <i class="fas fa-user-minus text-rose-600"></i>
+                Removed Participants with Orders
             </h3>
         </div>
         <div class="divide-y divide-gray-50">
 
-            {% for item in declined_participants %}
+            {% for item in removed_participants %}
             <div class="px-4 sm:px-6 py-3 flex items-center gap-3">
-                <span class="w-10 h-10 rounded-full bg-red-100 flex items-center justify-center">
-                    <i class="fas fa-user text-red-600 text-sm"></i>
+                <span class="w-10 h-10 rounded-full bg-rose-100 flex items-center justify-center">
+                    <i class="fas fa-user text-rose-600 text-sm"></i>
                 </span>
                 <div class="flex-1 min-w-0">
                     <p class="text-sm font-semibold text-gray-900 flex items-center gap-2 flex-wrap">
                         {{ item.user.first_name|default:item.user.username }}
-                        <span class="text-[10px] font-medium text-red-700 bg-red-100 px-2 py-0.5 rounded-full">
-                            ❌ Declined
+                        <span class="text-[10px] font-medium text-rose-700 bg-rose-100 px-2 py-0.5 rounded-full">
+                            🚪 Removed
                         </span>
                     </p>
                     <p class="text-xs text-gray-500 mt-0.5">
-                        Declined {{ item.resolved_at|timesince }} ago ·
-                        <span class="font-semibold text-red-600">
+                        Removed {{ item.removed_at|default:item.resolved_at|timesince }} ago ·
+                        <span class="font-semibold text-rose-600">
                             ordered ₦{{ item.total|intcomma }}
                         </span>
                     </p>
@@ -202,7 +202,7 @@
 
         </div>
     </div>
-    {% endif %} -->
+    {% endif %}
 
     <!-- ==================== ORDER INFO ==================== -->
     <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 sm:p-5">
@@ -260,20 +260,21 @@
                 {% for group in user_groups %}
                     {% with group.list.0.user as u %}
                     
-                    {% if u.id in declined_user_ids %}
-                        <!-- ❌ DECLINED TAB (greyed, dashed border, slash icon) -->
+                    {% if u.id in removed_user_ids %}
+                        <!-- 🚪 REMOVED TAB (greyed, dashed border, removed icon) -->
                         <button
                             type="button"
                             @click="activeUser = '{{ u.id }}'"
                             :class="activeUser === '{{ u.id }}'
-                                ? 'bg-gray-700 text-white shadow-md border-2 border-dashed border-red-400'
+                                ? 'bg-gray-700 text-white shadow-md border-2 border-dashed border-rose-400'
                                 : 'bg-gray-50 text-gray-500 border-2 border-dashed border-gray-300 hover:bg-gray-100'"
                             class="flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium transition-all whitespace-nowrap opacity-80">
-                            <i class="fas fa-user-slash text-[10px]"></i>
+                            <i class="fas fa-user-minus text-[10px]"></i>
                             {{ u.first_name|default:u.username|default:"Guest" }}
-                            <span class="text-[9px] opacity-75">(declined)</span>
+                            <span class="text-[9px] opacity-75">(removed)</span>
                         </button>
                     {% else %}
+                    
                         <!-- ✅ ACTIVE TAB (normal) -->
                         <button
                             type="button"
@@ -335,17 +336,10 @@
                             <span class="text-[10px] font-medium text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full">Kitchen Notified</span>
                         {% endif %}
 
-                        <!-- <form method="POST" action="{% url 'useradmin:order-change-status' bid=batch.bid %}" class="flex items-center gap-1.5">
-                            {% csrf_token %}
-                            <select name="status" class="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-600 outline-none">
-                                <option value="pending" {% if batch.status == 'pending' %}selected{% endif %}>Pending</option>
-                                <option value="processing" {% if batch.status == 'processing' %}selected{% endif %}>Processing</option>
-                                <option value="delivered" {% if batch.status == 'delivered' %}selected{% endif %}>Delivered</option>
-                            </select>
-                            <button type="submit" class="text-[10px] px-2.5 py-1.5 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 transition-colors">
-                                Update
-                            </button>
-                        </form> -->
+                        <span class="text-[10px] font-medium text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full flex items-center gap-1">
+                            <i class="far fa-clock text-[9px]"></i>
+                            {{ batch.date_created|date:"g:i A" }}
+                        </span>
                     </div>
                 </div>
 
@@ -432,17 +426,10 @@
                                 <span class="text-[10px] font-medium text-red-700 bg-red-50 px-2 py-0.5 rounded-full">Unpaid</span>
                             {% endif %}
 
-                            <form method="POST" action="{% url 'useradmin:order-change-status' bid=batch.bid %}" class="flex items-center gap-1.5">
-                                {% csrf_token %}
-                                <select name="status" class="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-600 outline-none">
-                                    <option value="pending" {% if batch.status == 'pending' %}selected{% endif %}>Pending</option>
-                                    <option value="processing" {% if batch.status == 'processing' %}selected{% endif %}>Processing</option>
-                                    <option value="delivered" {% if batch.status == 'delivered' %}selected{% endif %}>Delivered</option>
-                                </select>
-                                <button type="submit" class="text-[10px] px-2.5 py-1.5 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 transition-colors">
-                                    Update
-                                </button>
-                            </form>
+                            <span class="text-[10px] font-medium text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full flex items-center gap-1">
+                                <i class="far fa-clock text-[9px]"></i>
+                                {{ batch.date_created|date:"g:i A" }}
+                            </span>
                         </div>
                     </div>
 

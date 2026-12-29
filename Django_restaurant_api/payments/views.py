@@ -411,7 +411,7 @@ class CreatePaymentSessionAPIView(APIView):
 
             # 3. Calculate Totals
             total_price = session.session_batches.aggregate(total=Sum('total_price'))['total'] or 0
-            amounts = calculate_payment_amounts(total_price, service_mode, session.restaurant)
+            amounts = calculate_payment_amounts(total_price, session.service_mode, session.restaurant)
             
             if payment_method == 'card':
                 return Response({'error': 'Card payment is not supported via DVA yet'}, status=status.HTTP_400_BAD_REQUEST)
@@ -506,16 +506,20 @@ class CreatePaymentSessionAPIView(APIView):
             # =====================================================================
             # Clear any old error status
             redis_client.delete(f"payment_status:{checkout_session_id}")
-            
+
+            restaurant = session.restaurant
+            service_mode = session.service_mode
+
             with transaction.atomic():
                 session.vat_amount = amounts['vat']
                 session.expected_amount = final_amount
                 session.bank_fee = bank_fee
                 session.transaction_type = 'transfer'
+                session.delivery_fee = restaurant.delivery_fee if service_mode == 'delivery' else Decimal('0.00')
                 
                 session.save(update_fields=[
                     'vat_amount', 'expected_amount',
-                    'bank_fee', 'transaction_type'
+                    'bank_fee', 'transaction_type', 'delivery_fee'
                 ])
             
             session = save_unique_reference(session=session)
@@ -847,90 +851,6 @@ handle_payment_selection_api_view = HandlePaymentSelection.as_view()
 
 
 
-class SavePosCashAPIView(APIView):
-
-    @transaction.atomic
-    def post(self, request, *args, **kwargs):
-        try:
-            session_id = request.data.get('session_id')
-            waiter_id = request.data.get('waiter_in_charge')
-            payment_method = request.data.get('payment_method')
-
-            if not session_id:
-                return Response({"error": "Missing session_id"}, status=400)
-            
-            # ✅ Get session directly
-            session = get_object_or_404(
-                CheckoutSession.objects.select_related('dine_session'),
-                session_id=session_id, 
-                is_active=True, 
-                service_mode='dine_in', 
-                payment_in_progress=True
-            )
-
-            if payment_method == 'cash':
-                session.transaction_type = 'cash'
-
-            elif payment_method == 'pos':
-                session.transaction_type = 'pos'
-
-            now = timezone.now()
-
-            # ✅ Mark as paid
-            session.payment_status = 'paid'
-            session.amount_received = session.expected_amount
-            session.payment_in_progress = False  # ✅ FIXED: Should be False
-            session.is_active = False
-            session.waiter_for_payment = waiter_id
-            session.paid_at = now
-
-            session.save(update_fields=[
-                'payment_status', 
-                'amount_received', 
-                'payment_in_progress',
-                'waiter_for_payment',
-                'is_active',
-                'paid_at',
-                "transaction_type"
-            ])
-            
-            OrderBatch.objects.filter(checkout_session=session).update(payment_status='paid')
-
-            # ✅ Update related dine_session separately
-            if session.dine_session:
-                session.dine_session.status = 'expired'
-                session.dine_session.closed_at = now
-                session.dine_session.save(update_fields=['status', 'closed_at'])
-
-            payment_method = session.transaction_type
-
-            # Call the ledger!
-            create_ledger_entry(session, payment_method)
-
-            data = {
-                "payment_status": 'paid',
-                "amount_received": session.amount_received,
-                "payment_in_progress": False,
-            }
-
-            # ✅ Send payment notification message here using a cron job
-            
-            return Response({
-                "success": True,
-                "message": f"Payment status set to Paid for session {session.session_id}",
-                "data": data
-            }, status=201)
-        
-        except Exception as e:
-            return Response(
-                {'error': str(e)},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-
-save_pos_cash_api_view = SavePosCashAPIView.as_view()
-
-
-
 
 def verify_waiter_group_membership(chat_id, user_id, bot_token):
     """
@@ -1086,23 +1006,31 @@ class SavePosCashWaiterAPIView(APIView):
 
                 # Mark paid
                 now = timezone.now()
+                amounts = calculate_payment_amounts(total_ordered_value, 'dine_in', restaurant)
+
                 checkout_session.transaction_type = payment_method
                 checkout_session.payment_status = 'paid'
-                checkout_session.amount_received = checkout_session.expected_amount
+                checkout_session.amount_received = amounts['transfer_total']
+                checkout_session.expected_amount = amounts['transfer_total']
+                checkout_session.bank_fee = amounts['transfer_fee']
+                checkout_session.vat_amount = amounts.get('vat', Decimal('0.00'))
                 checkout_session.payment_in_progress = False
                 checkout_session.is_active = False
-                checkout_session.waiter_for_payment = waiter_telegram_id
+                checkout_session.waiter_for_payment = dine_session.waiter_telegram_id
                 checkout_session.paid_at = now
+
                 checkout_session.save(update_fields=[
                     'transaction_type',
                     'payment_status',
                     'amount_received',
+                    'expected_amount',
+                    'vat_amount',
+                    'bank_fee',
                     'payment_in_progress',
                     'is_active',
                     'waiter_for_payment',
                     'paid_at',
                 ])
-
                 OrderBatch.objects.filter(
                     checkout_session=checkout_session
                 ).update(payment_status='paid')

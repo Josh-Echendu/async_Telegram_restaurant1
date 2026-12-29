@@ -64,34 +64,57 @@ def generate_transaction_reference(id_val):
 import math
 
 
+# SQUAD_BASE_RATE = Decimal('0.0025')
+# SQUAD_VAT_RATE = Decimal('0.075')
+# SQUAD_TOTAL_RATE = SQUAD_BASE_RATE * (Decimal('1') + SQUAD_VAT_RATE)  # 0.0026875
+
+# SQUAD_CAP_BASE_FEE = Decimal('1000')
+# SQUAD_CAP_TOTAL_FEE = SQUAD_CAP_BASE_FEE * (Decimal('1') + SQUAD_VAT_RATE)  # 1075
+# SQUAD_CAP_GROSS_THRESHOLD = Decimal('400000') - SQUAD_CAP_TOTAL_FEE  # 398925
+
+# if grand_total <= SQUAD_CAP_GROSS_THRESHOLD:
+#     transfer_total = math.ceil(grand_total / (Decimal('1') - SQUAD_TOTAL_RATE))
+# else:
+#     transfer_total = math.ceil(grand_total + SQUAD_CAP_TOTAL_FEE)
+
+# transfer_fee = transfer_total - grand_total
+
+
 def calculate_payment_amounts(subtotal, service_mode, restaurant):
-    delivery_fee = Decimal(str(restaurant.delivery_fee)) if restaurant.delivery_fee else Decimal('0.00')
-
-    # 1. Calculate VAT and round to 2 decimal places (standard financial rounding)
-    vat = (subtotal * Decimal('0.075')).quantize(Decimal('0.01'), rounding=ROUND_UP)
-
-    # 2. Grand Total (keep as exact Decimal)
+    delivery_fee = Decimal('0.00')
+    vat = Decimal('0.00')
+    
     if service_mode == 'delivery':
+        delivery_fee = Decimal(str(restaurant.delivery_fee)) if restaurant.delivery_fee else Decimal('0.00')
         grand_total = subtotal + delivery_fee
     else:
+        # Calculate VAT and round to 2 decimal places
+        vat = (subtotal * Decimal('0.075')).quantize(Decimal('0.01'), rounding=ROUND_UP)
         grand_total = subtotal + vat
 
-    # 3. Transfer Fee: 0.25% of grand total, capped at ₦1,000
-    transfer_fee_raw = grand_total * Decimal('0.0025')
-    transfer_fee = math.ceil(min(transfer_fee_raw, Decimal('1000.00')))  # Ceil to whole number first
-    transfer_total = grand_total + Decimal(transfer_fee)
-    
-    # 4. Card Fee: 1.5%
+    # Transfer Fee: Squad 0.25% + 7.5% VAT on that fee (0.26875% effective), capped at ₦1,000 base (₦1,075 total)
+    SQUAD_TOTAL_RATE = Decimal('0.0026875')          # 0.25% * 1.075 (0.25% * 1 + 7.5%)
+    SQUAD_CAP_TOTAL_FEE = Decimal('1075.00')         # 1000 base + 75 VAT
+    SQUAD_CAP_GROSS_THRESHOLD = Decimal('398925.00') # 400,000 - 1,075
+
+
+    if grand_total <= SQUAD_CAP_GROSS_THRESHOLD:
+        transfer_total = math.ceil(grand_total / (Decimal('1') - SQUAD_TOTAL_RATE))
+    else:
+        transfer_total = math.ceil(grand_total + SQUAD_CAP_TOTAL_FEE)
+
+    transfer_fee = Decimal(str(transfer_total)) - grand_total
+
     card_fee_raw = grand_total * Decimal('0.015')
-    card_fee = math.ceil(card_fee_raw)  # Ceil to whole number first
+    card_fee = math.ceil(card_fee_raw)
     card_total = grand_total + Decimal(card_fee)
-    
+
     return {
         'total_price': subtotal,
         'vat': vat,
         'grand_total': grand_total,
-        'transfer_fee': transfer_fee,        # e.g., 19 (whole Naira)
-        'transfer_total': math.ceil(transfer_total),  # 7544
-        'card_fee': card_fee,                # e.g., 113 (whole Naira)
-        'card_total': math.ceil(card_total), # 7638
+        'transfer_fee': transfer_fee,
+        'transfer_total': transfer_total,
+        'card_fee': card_fee,
+        'card_total': math.ceil(card_total),
     }

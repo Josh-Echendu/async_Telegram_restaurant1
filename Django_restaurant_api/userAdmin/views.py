@@ -209,7 +209,7 @@ def dashboard(request, restaurant_id=None):
         .annotate(
             total_batch_price=Sum('session_batches__total_price')
         )
-        .order_by('-date_created')[:10]
+        .order_by('-id')[:10]
     )
  
     # 🔟 Monthly revenue
@@ -587,11 +587,14 @@ def dine_in_orders(request, restaurant_id=None):
             item_count=Count('session_batches__items', distinct=True),
             participant_count=Count(
                 'dine_session__participants',
-                filter=Q(dine_session__participants__status='accepted'),
+                filter=Q(
+                    dine_session__participants__status='accepted',
+                    dine_session__participants__is_host=False,
+                ),
                 distinct=True
             ),  # ✅ Aggregate in DB
         )
-        .order_by('-date_created')
+        .order_by('-id')
     )
 
     if restaurant.business_type == 'hotel':
@@ -683,7 +686,7 @@ def delivery_orders(request, restaurant_id=None):
         .annotate(
             total_batch_price=Sum('session_batches__total_price'),
         )
-        .order_by('-date_created')
+        .order_by('-id')
     )
     
     # Date filter
@@ -786,27 +789,32 @@ def dine_in_order_details(request, session_id, restaurant_id=None):
     dine_session = session.dine_session
     host = dine_session.user if dine_session else None
     participants = (
-        dine_session.participants.filter(status='accepted').select_related('user')
+        dine_session.participants.filter(status='accepted', is_host=False).select_related('user')
         if dine_session else []
     )
     participant_count = participants.count() if dine_session else 0
 
-    declined_participants = []
+    removed_participants = []
     if dine_session:
-        for p in dine_session.participants.filter(status='declined').select_related('user'):
+        for participant in (
+            dine_session.participants
+            .filter(status='removed', is_host=False)
+            .select_related('user')
+        ):
             total = (
                 session.session_batches
-                .filter(telegram_user=p.user)
+                .filter(telegram_user=participant.user)
                 .aggregate(t=Sum('total_price'))['t'] or 0
             )
             if total > 0:
-                declined_participants.append({
-                    'user': p.user,
-                    'resolved_at': p.resolved_at,
+                removed_participants.append({
+                    'user': participant.user,
+                    'resolved_at': participant.resolved_at,
+                    'removed_at': participant.removed_at,
                     'total': total,
                 })
 
-    declined_user_ids = [item['user'].id for item in declined_participants]
+    removed_user_ids = [item['user'].id for item in removed_participants]
     subtotal = session.total_batch_price or 0
     
     batches = []
@@ -828,8 +836,10 @@ def dine_in_order_details(request, session_id, restaurant_id=None):
             'payment_status': batch.payment_status,
             'notified_kitchen': batch.notified_kitchen,
             'notified_user': batch.notified_user,
+            'date_created': batch.date_created,   # 👈 ADD THIS
         })
     
+    batches.sort(key=lambda b: b['user'].id if b['user'] else 0)
     items_count = sum(len(b['items']) for b in batches)
     
     vat_amount = session.vat_amount or 0
@@ -848,8 +858,8 @@ def dine_in_order_details(request, session_id, restaurant_id=None):
         'dine_session': dine_session,
         'host': host,
         'participants': participants,
-        'declined_participants': declined_participants,
-        'declined_user_ids': declined_user_ids,
+        'removed_participants': removed_participants,
+        'removed_user_ids': removed_user_ids,
         'items_count': items_count,
         'participant_count': participant_count,
     }
@@ -1603,8 +1613,13 @@ def _build_table_timeline(dine_session):
             "is_alert": False,
         })
 
-    # ─── 3. Participants (status-aware) ───
+    # ─── 3. Participants (reconstructed from timestamps, host excluded) ───
     for participant in dine_session.participants.all():
+
+        # Skip host row — host is already shown in the 👑 "opened table" event
+        if participant.is_host:
+            continue
+
         user = participant.user
 
         if not user:
@@ -1620,36 +1635,44 @@ def _build_table_timeline(dine_session):
                 or "Unknown User"
             )
 
+        # 1. Request event (always exists on the row)
         if participant.status == 'pending':
-            events.append({
-                "time": participant.requested_at,
-                "title": f"{username} requested to join",
-                "description": "Awaiting host approval",
-                "icon": "📩",
-                "is_alert": False,
-            })
+            request_desc = "Awaiting host approval"
+        else:
+            request_desc = "Join request sent"
 
-        elif participant.status == 'accepted':
-            events.append({
-                "time": participant.resolved_at or participant.requested_at,
-                "title": f"{username} joined",
-                "description": "Participant connected to table",
-                "icon": "👥",
-                "is_alert": False,
-            })
+        events.append({
+            "time": participant.requested_at,
+            "title": f"{username} requested to join",
+            "description": request_desc,
+            "icon": "📩",
+            "is_alert": False,
+        })
 
-        elif participant.status == 'declined':
-            events.append({
-                "time": participant.resolved_at or participant.requested_at,
-                "title": f"{username} was declined",
-                "description": "Host declined the join request",
-                "icon": "❌",
-                "is_alert": False,
-            })
+        # 2. Resolution event
+        if participant.resolved_at:
+            if participant.status == 'declined':
+                events.append({
+                    "time": participant.resolved_at,
+                    "title": f"{username} was declined",
+                    "description": "Host declined the join request",
+                    "icon": "❌",
+                    "is_alert": False,
+                })
+            else:
+                # accepted OR removed → resolved_at is when host accepted them
+                events.append({
+                    "time": participant.resolved_at,
+                    "title": f"{username} joined",
+                    "description": "Participant connected to table",
+                    "icon": "👥",
+                    "is_alert": False,
+                })
 
-        elif participant.status == 'removed':
+        # 3. Removal event (only if removed)
+        if participant.status == 'removed' and participant.removed_at:
             events.append({
-                "time": participant.removed_at or participant.requested_at,
+                "time": participant.removed_at,
                 "title": f"{username} was removed",
                 "description": "Removed from the table after joining",
                 "icon": "🚪",
@@ -1662,9 +1685,27 @@ def _build_table_timeline(dine_session):
     if checkout:
         for batch in checkout.session_batches.all():
             kitchen_total += batch.total_price
+
+            user = batch.telegram_user
+            print("telegram_user object.....", user)
+
+            if not user:
+                username = "Unknown User"
+            else:
+                raw_username = (user.username or "").strip()
+                if raw_username.lower() == "none":
+                    raw_username = ""
+
+                username = (
+                    raw_username
+                    or (user.first_name or "").strip()
+                    or "Unknown User"
+                )
+
+            print("username....: ", username)
             events.append({
                 "time": batch.date_created,
-                "title": f"Order [#{batch.bid}] Sent",
+                "title": f"Order [#{batch.bid}] Sent by 👥 {username}",
                 "description": f"Food: ₦{batch.total_price:,.2f}",
                 "icon": "📝",
                 "is_alert": False,
@@ -1675,6 +1716,7 @@ def _build_table_timeline(dine_session):
             financial_total = checkout.amount_received
             vat_amount = checkout.vat_amount or Decimal('0.00')
             bank_fee = checkout.bank_fee or Decimal('0.00')
+
         elif kitchen_total > 0:
             amounts = calculate_payment_amounts(
                 kitchen_total, 'dine_in', dine_session.restaurant
@@ -1814,113 +1856,6 @@ def _build_table_timeline(dine_session):
         "total": financial_total,
     }
 
-    
-# @admin_required
-# def audit_dashboard_view(request):
-#     membership = get_admin_restaurant(request)
-#     restaurant = membership.restaurant
-#     today = timezone.now().date()
-
-#     # ─── 2. KPI AGGREGATIONS ───
-#     base_batch_query = OrderBatch.objects.filter(
-#         restaurant=restaurant,
-#         date_created__date=today,
-#         checkout_session__payment_status='paid'
-#     )
-
-#     total_revenue = base_batch_query.aggregate(Sum('total_price'))['total_price__sum'] or 0
-
-#     total_cash_pos = base_batch_query.filter(
-#         checkout_session__transaction_type__in=['cash', 'pos']
-#     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
-
-#     total_transfer = base_batch_query.filter(
-#         checkout_session__transaction_type='transfer'
-#     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
-
-
-
-#     # ─── 3. SESSIONS & FRAUD DETECTION ───
-#     dine_sessions_today = DineInOTPSession.objects.filter(
-#         restaurant=restaurant,
-#         status__in=['verified', 'expired', 'cancelled'],
-#     ).select_related(
-#         'checkout_session',
-#         'cancelled_by',
-#     ).prefetch_related(
-#         'participants',
-#         'participants__user',
-#         'audit_logs',
-#         'audit_logs__performed_by',
-#         'audit_logs__performed_by__memberships',
-#         'checkout_session__session_batches',
-#         'checkout_session__session_batches__telegram_user'
-#     ).order_by('-id')
-
-
-#     dine_sessions_data = []
-#     suspicious_count = 0
-
-#     for dine_session in dine_sessions_today:
-#         timeline, financials = _build_table_timeline(dine_session)
-
-#         kitchen_total = financials['food']
-
-#         fraud_flag = "NORMAL"
-#         # if dine_session.status == 'cancelled' and kitchen_total > 0:
-#         if dine_session.status == 'cancelled':
-#             fraud_flag = "CRITICAL"
-#             suspicious_count += 1
-#         elif dine_session.audit_logs.filter(action='MANUAL_PAID').exists():
-#             fraud_flag = "SUSPICIOUS"
-#             suspicious_count += 1
-
-#         checkout = getattr(dine_session, 'checkout_session', None)
-#         checkout_session_id = checkout.session_id if checkout else None
-
-#         transaction_type = checkout.transaction_type if checkout else None
-#         checkout_url = (
-#             reverse('useradmin:dine-in-order-details',
-#                     kwargs={'session_id': checkout.session_id})
-#             if checkout else None
-#         )
-
-#         dine_sessions_data.append({
-#             "id": dine_session.session_id,
-#             "checkout_session_id": checkout_session_id,
-#             "table_number": dine_session.table_number,
-#             "waiter_name": dine_session.waiter_username,
-#             "waiter_telegram_id": dine_session.waiter_telegram_id,   # 👈 ADD THIS LINE
-
-#             "opened_at": dine_session.created_at,
-#             "closed_at": dine_session.closed_at,
-#             "status": dine_session.status,
-#             "amount": financials['total'],
-#             "kitchen_value": financials['food'],
-#             "vat_service_fee": financials['total'] - financials['food'],  # 👈 this
-            
-#             "transaction_type": transaction_type,   # 👈 new
-#             "checkout_url": checkout_url,           # 👈 new
-#             "fraud_flag": fraud_flag,
-#             "timeline": timeline,
-#         })
-
-#     # ─── 4. LEADERBOARD (placeholder) ───
-#     leaderboard = [
-#         {"name": "John Doe", "orders_count": 50, "shrinkage": 15, "unaccounted_value": 50000},
-#         {"name": "Sarah Jane", "orders_count": 40, "shrinkage": 1, "unaccounted_value": 2000},
-#     ]
-
-#     context = {
-#         "total_revenue": total_revenue,
-#         "total_cash_pos": total_cash_pos,
-#         "total_transfer": total_transfer,
-#         "suspicious_count": suspicious_count,
-#         "sessions": dine_sessions_data,
-#         "leaderboard": leaderboard,
-#     }
-
-#     return render(request, 'useradmin/audit_dashboard2.html', context)
 
 
 # manual_paid_logs = AuditLog.objects.filter(
@@ -1937,18 +1872,31 @@ from django.db.models import (
     BooleanField, Case, Count, Exists, OuterRef, Q, Sum, Value, When,
 )
 
+
 @admin_required
 def audit_dashboard_view(request):
     membership = get_admin_restaurant(request)
     restaurant = membership.restaurant
-    today = timezone.now().date()
+    today = timezone.localdate()
 
-    # ─── KPI AGGREGATIONS (unchanged) ───
+    date_param = (request.GET.get('date') or '').strip()
+    if date_param:
+        try:
+            selected_date = datetime.strptime(date_param, '%Y-%m-%d').date()
+        except ValueError:
+            selected_date = today
+    else:
+        selected_date = today
+
+    # ─── KPI AGGREGATIONS ───
+    # Give me all OrderBatches whose table was opened on selected_date
     base_batch_query = OrderBatch.objects.filter(
         restaurant=restaurant,
-        date_created__date=today,
-        checkout_session__payment_status='paid'
+        checkout_session__dine_session__created_at__date=selected_date,
+        checkout_session__payment_status='paid',
+        checkout_session__service_mode='dine_in',
     )
+
     total_revenue = base_batch_query.aggregate(Sum('total_price'))['total_price__sum'] or 0
     total_cash_pos = base_batch_query.filter(
         checkout_session__transaction_type__in=['cash', 'pos']
@@ -1957,15 +1905,24 @@ def audit_dashboard_view(request):
         checkout_session__transaction_type='transfer'
     ).aggregate(Sum('total_price'))['total_price__sum'] or 0
 
+    checkout_session_query = CheckoutSession.objects.filter(
+        restaurant=restaurant,
+        dine_session__created_at__date=selected_date,
+        payment_status='paid',
+        service_mode='dine_in',
+    )
+    total_vat = checkout_session_query.aggregate(Sum('vat_amount'))['vat_amount__sum'] or 0
+
+
     manual_paid_logs = AuditLog.objects.filter(
         dine_session_id=OuterRef('pk'),
         action='MANUAL_PAID',
     )
 
-    # ─── BASE QUERYSET (used for counts + filtered views) ───
+    # ─── BASE QUERYSET ───
     base_sessions = DineInOTPSession.objects.filter(
         restaurant=restaurant,
-        # created_at__date=today,
+        created_at__date=selected_date,
     ).exclude(
         status='pending',
     ).select_related(
@@ -1987,7 +1944,7 @@ def audit_dashboard_view(request):
         )
     ).order_by('-id')
 
-    # ─── COUNTS (one query, used for KPI + tab badges) ───
+    # ─── COUNTS ───
     counts = base_sessions.aggregate(
         paid=Count('id', filter=Q(checkout_session__payment_status='paid')),
         cancelled=Count('id', filter=Q(status='cancelled')),
@@ -2008,7 +1965,7 @@ def audit_dashboard_view(request):
     }
     suspicious_count = counts['suspicious']
 
-    # ─── TAB FILTER (default: unpaid — the actionable tab) ───
+    # ─── TAB FILTER ───
     status = (request.GET.get('status') or 'unpaid').lower()
 
     if status == 'paid':
@@ -2071,17 +2028,19 @@ def audit_dashboard_view(request):
         "total_revenue": total_revenue,
         "total_cash_pos": total_cash_pos,
         "total_transfer": total_transfer,
+        "total_vat": total_vat,
         "suspicious_count": suspicious_count,
         "sessions": dine_sessions_data,
 
-        # Tab state
         "restaurant": restaurant,
         "status_filter": status,
         "bucket_counts": bucket_counts,
+
+        "selected_date": selected_date.isoformat(),
+        "today_str": today.isoformat(),
     }
 
     return render(request, 'useradmin/audit_dashboard2.html', context)
-
 
 
 @csrf_protect
@@ -2174,11 +2133,11 @@ def save_pos_cash_manager_override(request):
                 }, status=200)
 
             # State checks
-            if not checkout_session.is_active or not checkout_session.payment_in_progress:
-                return JsonResponse(
-                    {"error": "This session is no longer awaiting payment."},
-                    status=400,
-                )
+            # if not checkout_session.is_active or not checkout_session.payment_in_progress:
+            #     return JsonResponse(
+            #         {"error": "This session is no longer awaiting payment."},
+            #         status=400,
+            #     )
 
             if dine_session.status in ('cancelled', 'expired'):
                 return JsonResponse(
@@ -2201,9 +2160,14 @@ def save_pos_cash_manager_override(request):
             # ─── 5. MARK PAID ───
             now = timezone.now()
 
+            amounts = calculate_payment_amounts(total_ordered_value, 'dine_in', restaurant)
+
             checkout_session.transaction_type = payment_method
             checkout_session.payment_status = 'paid'
-            checkout_session.amount_received = checkout_session.expected_amount
+            checkout_session.amount_received = amounts['transfer_total']
+            checkout_session.expected_amount = amounts['transfer_total']
+            checkout_session.vat_amount = amounts.get('vat', Decimal('0.00'))
+            checkout_session.bank_fee = amounts['transfer_fee']
             checkout_session.payment_in_progress = False
             checkout_session.is_active = False
             checkout_session.waiter_for_payment = dine_session.waiter_telegram_id
@@ -2213,6 +2177,9 @@ def save_pos_cash_manager_override(request):
                 'transaction_type',
                 'payment_status',
                 'amount_received',
+                'expected_amount',
+                'bank_fee',
+                'vat_amount',
                 'payment_in_progress',
                 'is_active',
                 'waiter_for_payment',
