@@ -14,7 +14,6 @@ from datetime import datetime, timedelta
 redis_client = redis.Redis.from_url(settings.REDIS_URL)
 
 
-
 def create_ledger_entry(session, payment_method):
     gross = Decimal(str(session.amount_received or session.expected_amount or 0))
     if gross <= 0:
@@ -25,35 +24,44 @@ def create_ledger_entry(session, payment_method):
 
     vat = Decimal(str(session.vat_amount or 0))
     bank_fee = Decimal(str(session.bank_fee or 0))
+    delivery_fee = Decimal(str(session.delivery_fee or 0))
 
-    # Subtotal = Food + delivery (everything except VAT and service fee)
-    subtotal = gross - vat - bank_fee
-
+    subtotal = Decimal('0.00')
     commission = Decimal('0.00')
 
-    if business_type == 'vendor':
+    if session.service_mode == 'delivery' or business_type == 'vendor':
+        subtotal = gross - bank_fee - delivery_fee
+
         trial_start = restaurant.bot_created or restaurant.created_at
         if trial_start:
             days_active = (timezone.localdate() - trial_start.date()).days
             if days_active >= 30:
                 commission = (subtotal * Decimal('0.01')).quantize(Decimal('0.01'), rounding=ROUND_UP)
     else:
+        # Dine_in order
+        subtotal = gross - vat - bank_fee
         commission = (subtotal * Decimal('0.01')).quantize(Decimal('0.01'), rounding=ROUND_UP)
 
     if payment_method == 'transfer':
+        if session.service_mode == 'delivery' or business_type == 'vendor':
+            
+            # Add delivery fee back so vendor doesn't lose it
+            restaurant_payout = (subtotal - commission) + delivery_fee
+        else:
+            # Restaurant gets food (minus 1%) + full VAT
+            restaurant_payout = (subtotal - commission) + vat
 
         # Restaurant gets their food (minus 1%) + full VAT.
         # Platform keeps commission + bank_fee (Squad fee comes out of bank_fee externally).
-        restaurant_payout = (subtotal - commission) + vat
         platform_fee = commission + bank_fee
         net_amount = restaurant_payout
         status = 'pending_payout'
     else:
+    
         # Cash / POS: restaurant already holds gross.
         # Restaurant owes platform = 1% commission + bank_fee service fee.
-        amount_owed_to_platform = commission + bank_fee
-        platform_fee = amount_owed_to_platform
-        net_amount = Decimal('0.00')  # no payout from platform
+        platform_fee = commission + bank_fee
+        net_amount = Decimal('0.00') # no payout from platform
         status = 'pending_invoice'
 
     LedgerEntry.objects.get_or_create(
@@ -67,7 +75,6 @@ def create_ledger_entry(session, payment_method):
             'status': status,
         }
     )
-
 
 
 from django.utils.dateparse import parse_datetime
