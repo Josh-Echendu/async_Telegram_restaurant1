@@ -144,53 +144,116 @@ def squad_webhook(request):
             # 👇 ROUTE 1: INVOICE (Starts with INV_)
             # =====================================================================
             if merchant_ref.startswith('INV_'):
+
+                # 1. Fast fetch without lock
+                invoice = (
+                    AuditInvoice.objects
+                    .select_related('restaurant')
+                    .filter(transaction_ref=merchant_ref)
+                    .first()
+                )
+
+                if not invoice:
+                    print(f"⚠️ Invoice not found for merchant_ref {merchant_ref}")
+                    return HttpResponse(status=200)
+
+                # 2. Idempotency before any network call
+                if invoice.status == 'paid':
+                    return HttpResponse(status=200)
+
+                # 3. Expired requery — OUTSIDE any transaction
+                effective_status = squad_status
+                effective_amount = amount_received
+                effective_payload = payload
+
+                if squad_status == 'expired' and invoice.transaction_ref:
+                    latest_status, requery_amount, rows = check_squad_transaction_status(
+                        invoice.transaction_ref
+                    )
+                    if latest_status == 'success':
+                        effective_status = 'success'
+                        effective_amount = requery_amount
+                        effective_payload = rows
+
+                # 4. Narrow atomic: lock, re-check idempotency, save
                 with transaction.atomic():
-                    invoice = (
+                    locked_invoice = (
                         AuditInvoice.objects
                         .select_for_update(of=('self',))
                         .select_related('restaurant')
-                        .filter(transaction_ref=merchant_ref)
-                        .first()
+                        .get(pk=invoice.pk)
                     )
-                    
-                    if invoice:
-                        # Delegate to the new function!
-                        process_invoice_payment_status(
-                            invoice=invoice,
-                            squad_status=squad_status,
-                            amount_received=amount_received,
-                            webhook_payload=payload
-                        )
-                        return HttpResponse(status=200) # 👈 FIX 1: Added closing parenthesis
-                    
-                    print(f"⚠️ Invoice not found for merchant_ref {merchant_ref}")
+
+                    if locked_invoice.status == 'paid':
+                        return HttpResponse(status=200)
+
+                    process_invoice_payment_status(
+                        invoice=locked_invoice,
+                        squad_status=effective_status,
+                        amount_received=effective_amount,
+                        webhook_payload=effective_payload,
+                    )
                     return HttpResponse(status=200)
 
             # =====================================================================
             # 👇 ROUTE 2: ORDER (Starts with FORK)
             # =====================================================================
             elif merchant_ref.startswith('FORK'):
-                with transaction.atomic():
-                    session = (
-                        CheckoutSession.objects
-                        .select_for_update(of=('self',)) # 👈 FIX 2: Added select_for_update
-                        .select_related('dine_session', 'restaurant')
-                        .filter(transaction_reference=merchant_ref)
-                        .first()
-                    )
-                    
-                    if session:
-                        process_squad_payment_status(
-                            session=session,
-                            squad_status=squad_status,
-                            amount_received=amount_received,
-                            webhook_payload=payload,
-                        )
-                        print(f"✅ Order Webhook processed {squad_status} for {merchant_ref}")
-                        return HttpResponse(status=200)
-                        
+
+                # 1. Fast fetch without lock
+                session = (
+                    CheckoutSession.objects
+                    .select_related('dine_session', 'restaurant')
+                    .filter(transaction_reference=merchant_ref)
+                    .first()
+                )
+
+                if not session:
                     print(f"⚠️ Session not found for merchant_ref {merchant_ref}")
                     return HttpResponse(status=200)
+
+                # 2. Idempotency before any network call
+                if session.payment_status == 'paid':
+                    return HttpResponse(status=200)
+
+                # 3. Expired requery — OUTSIDE any transaction
+                effective_status = squad_status
+                effective_amount = amount_received
+                effective_payload = payload
+
+                if squad_status == 'expired':
+                    latest_status, requery_amount, rows = check_squad_transaction_status(
+                        session.transaction_reference
+                    )
+                    if latest_status == 'success':
+                        effective_status = 'success'
+                        effective_amount = requery_amount
+                        effective_payload = rows
+
+                # 4. Narrow atomic: lock, re-check idempotency, save
+                with transaction.atomic():
+                    locked_session = (
+                        CheckoutSession.objects
+                        .select_for_update(of=('self',))
+                        .select_related('dine_session', 'restaurant')
+                        .get(pk=session.pk)
+                    )
+
+                    if locked_session.payment_status == 'paid':
+                        return HttpResponse(status=200)
+
+                    response = process_squad_payment_status(
+                        session=locked_session,
+                        squad_status=effective_status,
+                        amount_received=effective_amount,
+                        webhook_payload=effective_payload,
+                    )
+                    if not response:
+                        print(f"Session doesn't exist: {effective_status} for {merchant_ref}")
+
+                    print(f"✅ Order Webhook processed {effective_status} for {merchant_ref}")
+
+                return HttpResponse(status=200)
 
             # =====================================================================
             # 👇 ROUTE 3: UNKNOWN PREFIX
@@ -271,6 +334,9 @@ class RequeryInvoiceStatusAPIView(APIView):
         if invoice_data['status'] == 'paid':
             return Response({'status': 'success', 'message': 'Already paid'}, status=status.HTTP_200_OK)
 
+        if not invoice_data.get('transaction_ref'):
+            return Response({'status': 'pending', 'message': 'Transaction not found.'}, status=status.HTTP_200_OK)
+            
         # 2. Re-query Squad (NO LOCKS HELD - Safe!)
         try:
             latest_status, amount_received, rows = check_squad_transaction_status(invoice_data.get('transaction_ref'))
@@ -289,17 +355,6 @@ class RequeryInvoiceStatusAPIView(APIView):
                     # Double-check idempotency inside the lock
                     if locked_invoice.status != 'paid':
                         process_invoice_payment_status(locked_invoice, latest_status, amount_received, webhook_payload=rows)
-
-                # 4. Push to Redis so the frontend SSE picks it up instantly
-                redis_client.setex(
-                    f"payment_status:{invoice_id}",
-                    600,
-                    json.dumps({
-                        "status": latest_status,
-                        "transaction_ref": invoice_data.get('transaction_ref'),
-                        "message": "Invoice payment processed successfully."
-                    })
-                )
                 
                 return Response({'status': latest_status}, status=status.HTTP_200_OK)
 
@@ -1031,6 +1086,7 @@ class SavePosCashWaiterAPIView(APIView):
                     'waiter_for_payment',
                     'paid_at',
                 ])
+
                 OrderBatch.objects.filter(
                     checkout_session=checkout_session
                 ).update(payment_status='paid')

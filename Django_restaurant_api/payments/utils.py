@@ -79,7 +79,6 @@ def create_ledger_entry(session, payment_method):
 
 from django.utils.dateparse import parse_datetime
 
-@transaction.atomic
 def process_squad_payment_status(session, squad_status, amount_received=None, webhook_payload=None):
     """
     Reusable function to handle a payment status update from Squad.
@@ -93,12 +92,6 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     # Idempotency check
     if session.payment_status == 'paid':
         return True
-
-    if squad_status == 'expired':
-        latest_status, amount_received, rows = check_squad_transaction_status(session.transaction_reference)
-        if latest_status == 'success':
-            squad_status = 'success'
-            webhook_payload = rows
 
     if webhook_payload:
         session.webhook_payload = webhook_payload
@@ -153,6 +146,7 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
         # 👇 DINE-IN SPECIFIC LOGIC (Table session, participants, Redis cleanup)
         # =====================================================================
         if session.service_mode == 'dine_in' and session.dine_session:
+            
             # 1. Expire the dine-in session
             session.dine_session.status = 'expired'
             session.dine_session.closed_at = now
@@ -222,10 +216,11 @@ def process_squad_payment_status(session, squad_status, amount_received=None, we
     return True
 
 
+
 def process_invoice_payment_status(invoice, squad_status, amount_received=None, webhook_payload=None):
     """
-    Reusable function to handle Invoice payment updates.
-    Used by Webhook and Re-query APIs.
+    Pure DB saver — no network calls. Callers must do Squad requery
+    (if needed) outside any transaction before invoking this function.
     """
     squad_status = squad_status.lower()
 
@@ -233,78 +228,53 @@ def process_invoice_payment_status(invoice, squad_status, amount_received=None, 
     if invoice.status == 'paid':
         return True
 
-    # 2. Check if expired was actually a success FIRST
-    if squad_status == 'expired' and invoice.transaction_ref:
-
-        print(f"🔍 Checking Squad to ensure {invoice.transaction_ref} isn't actually a success...")
-        latest_status, actual_amount, rows = check_squad_transaction_status(invoice.transaction_ref)
-        
-        if latest_status == 'success':
-            squad_status = 'success'
-            amount_received = actual_amount
-            webhook_payload = rows
-
     if webhook_payload:
         invoice.webhook_payload = webhook_payload
 
-    # 3. Handle Database Updates
+    # 2. Handle Database Updates
     if squad_status == 'success':
 
-        # Mark as Paid
         invoice.status = 'paid'
         invoice.save(update_fields=['status', 'webhook_payload'])
-        
-        # Unlock the Restaurant
+
         restaurant = invoice.restaurant
         restaurant.is_accepting_orders = True
 
-        # 👇 FIXED BILLING LOGIC HERE
         if restaurant.business_type == 'vendor':
             now = timezone.now()
-            
+
             # If they pay BEFORE the due date, extend from the old due date
-            if invoice.due_date and invoice.due_date > now:
-                restaurant.next_billing_date = invoice.due_date + timedelta(days=30)
-            else:
-                # If they pay LATE, extend from today
-                restaurant.next_billing_date = now + timedelta(days=30)
-
-        if restaurant.business_type == 'vendor':
-
-            now = timezone.now()
-            
-            # 👇 FIX: Compare date to date
             if invoice.due_date and invoice.due_date >= now.date():
                 
                 # They paid EARLY or ON TIME. Anchor to the immutable due_date. We add 30 days, and combine it with the exact time they paid today.
                 target_date = invoice.due_date + timedelta(days=30)
-
-                restaurant.next_billing_date = timezone.make_aware(datetime.combine(target_date, now.time()))
+                
+                restaurant.next_billing_date = timezone.make_aware(
+                    datetime.combine(target_date, now.time())
+                )
             else:
-
-                # They paid LATE. Extend from today.
+                # If they pay LATE, extend from today
                 restaurant.next_billing_date = now + timedelta(days=30)
-            
+
         restaurant.save(update_fields=[
             'next_billing_date',
-            'is_accepting_orders'
+            'is_accepting_orders',
         ])
 
         print(f"✅ Invoice {invoice.invoice_id} marked as PAID.")
-        
+
         # Optional: Trigger Telegram Notification
         # transaction.on_commit(lambda: push_unlock_message_to_telegram_stream(restaurant))
 
     elif squad_status in ['mismatch', 'expired']:
-        # Keep status as pending/overdue, just save payload for debugging
         invoice.save(update_fields=['webhook_payload'])
         print(f"⚠️ Invoice {invoice.invoice_id} status is {squad_status}.")
 
-    # 4. ONLY ONE REDIS CALL TO PUSH TO SSE
+    # 3. Redis push after commit
     messages = {
         "success": "Invoice payment received successfully.",
         "mismatch": "We received the wrong amount. A refund has been processed.",
-        "expired": "This account has expired. Any funds sent will be refunded."
+        "expired": "This account has expired. Any funds sent will be refunded.",
     }
 
     def push_to_redis():
@@ -314,15 +284,14 @@ def process_invoice_payment_status(invoice, squad_status, amount_received=None, 
             json.dumps({
                 "status": squad_status,
                 "invoice_id": invoice.invoice_id,
-                "message": messages.get(squad_status, f"Payment {squad_status}.")
-            })
+                "message": messages.get(squad_status, f"Payment {squad_status}."),
+            }),
         )
 
     # Run Redis push ONLY if the database commits successfully
     transaction.on_commit(push_to_redis)
-    
-    return True
 
+    return True
 
 
 
@@ -378,7 +347,10 @@ def check_squad_transaction_status(transaction_reference, max_retries=3):
 
             # 1. Scan for SUCCESS (highest priority)
             for row in rows:
-                if row.get('transaction_status', '').upper() == 'SUCCESS':
+                if (
+                    row.get('transaction_status', '').upper() == 'SUCCESS'
+                    and not row.get('refund')
+                ):
                     latest_status = 'success'
                     amount_received = row.get('amount_received')
                     break

@@ -1530,10 +1530,10 @@ def cancel_dine_in_session(request):
             checkout_session.payment_in_progress = False
             checkout_session.save(update_fields=['is_active', 'payment_in_progress'])
 
-        dine_session.participants.filter(status='accepted').update(
-            status='removed', 
-            removed_at=timezone.now()
-        )
+        # dine_session.participants.filter(status='accepted').update(
+        #     status='removed', 
+        #     removed_at=timezone.now()
+        # )
 
         # ─── 7. IMMUTABLE AUDIT LOG ───
         AuditLog.objects.create(
